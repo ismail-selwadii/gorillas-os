@@ -21,7 +21,7 @@
     finSettings:{to:'finPrivate', keys:['revenueTarget','cashOnHand','collectionRate','budget','expenseApprovalLimit','varianceThreshold','marginFloor','bonusBudget','salesCommissionPct','commissionScope'], canWrite:()=>LIVE.role()==='ceo'},
   };
   const STATE_KEY = {team:'team', clients:'clients', bookings:'bookings', chats:'chats', metrics:'metrics', posts:'posts', files:'files', leads:'leads', complaints:'complaints', notifications:'notifications', comments:'comments', audit:'audit', escalations:'escalations', contentbank:'contentBank', notifprefs:'notifPrefs', compensation:'compensation', kpi:'kpiEvents', templates:'templates', invoices:'invoices', discounts:'discountRequests', campaigns:'campaignReports',
-    expenses:'expenses', leaves:'leaves', checkins:'checkins', reviews:'reviews', bonusRuns:'bonusRuns', risks:'risks', accessGrants:'accessGrants', surveys:'surveys', closes:'closes', capHistory:'capHistory', finSettings:'finSettings', freelancerPaid:'freelancerPaid', jobs:'jobs', candidates:'candidates', churnLog:'churnLog', campaignChanges:'campaignChanges'};
+    expenses:'expenses', leaves:'leaves', checkins:'checkins', reviews:'reviews', bonusRuns:'bonusRuns', risks:'risks', accessGrants:'accessGrants', surveys:'surveys', closes:'closes', capHistory:'capHistory', finSettings:'finSettings', freelancerPaid:'freelancerPaid', jobs:'jobs', candidates:'candidates', churnLog:'churnLog', campaignChanges:'campaignChanges', extras:'extras'};
   LIVE.role = ()=> LIVE.profile ? LIVE.profile.role : null;
   const coll = key => String(key).replace(/^agency_/,'');
   const hash = s => { let h=5381; for(let i=0;i<s.length;i++) h=((h<<5)+h+s.charCodeAt(i))|0; return (h>>>0).toString(36); };

@@ -606,6 +606,17 @@ h1,h2,h3,.display,.section-title,.client-name,.brand-name{ font-family:var(--fon
 .nc-edit summary{ cursor:pointer; font-size:12.5px; font-weight:700; margin-top:8px; color:var(--ink); }
 .nc-inline select, .nc-inline input{ padding:7px 9px; border-radius:8px; border:1.5px solid var(--line); font-size:13px; background:var(--paper-2); }
 @media (max-width:600px){ .svc-grid{ grid-template-columns:1fr; } .nc-pkgs{ grid-template-columns:1fr 1fr; } .ct-grid{ grid-template-columns:1fr 1fr; } }
+
+/* ---- extra services & follow-up plan ---- */
+.ex-row{ border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin-bottom:8px; background:var(--paper-2); }
+.ex-row.ex-late{ border-color:var(--danger); }
+.ex-head{ display:flex; justify-content:space-between; gap:8px; align-items:flex-start; flex-wrap:wrap; }
+.ex-meta{ display:flex; flex-wrap:wrap; gap:6px 14px; font-size:12.5px; color:var(--text-mute); margin-top:6px; }
+.ex-actions{ display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:8px; }
+.ex-actions input{ flex:1; min-width:160px; padding:7px 9px; border-radius:8px; border:1.5px solid var(--line); font-size:13px; }
+.plan-list{ display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:8px; margin-bottom:10px; }
+.plan-list > div{ display:flex; flex-direction:column; gap:3px; border:1px solid var(--line); border-radius:10px; padding:8px 10px; font-size:12.5px; }
+.plan-list span{ color:var(--text-mute); } .plan-list b{ font-size:13.5px; }
 </style>
 </head>
 <body>
@@ -1220,9 +1231,10 @@ function autoGenerateInvoices(){
     }
     if(ct && ct.offer && month===monthAdd(ct.startMonth, ct.offer.months-1)){
       notifyOnce(c.id, ['marketing_manager'], `${ct.offer.label} لـ ${c.company} ينتهي هذا الشهر — بعده: ${clientMonthlyPrice(c)? clientMonthlyPrice(c)+' '+BILLING.currency+' شهرياً':'السعر غير محدد بعد'}. جهّز التجديد.`);
-      notifyOnce(c.id, ['account_manager'], `عرض ${c.company} ينتهي هذا الشهر — نسّق مع الإدارة قبل نهاية الشهر لتجديد الاشتراك.`);
+      notifyOnce(c.id, [c.assigned.account_manager?'account_manager':'media_buyer'], `عرض ${c.company} ينتهي هذا الشهر — نسّق مع الإدارة قبل نهاية الشهر لتجديد الاشتراك.`);
     }
   });
+  if(syncExtraInvoices()) changed = true;
   if(changed){ saveInvoices(); }
 }
 function notifyOnce(clientId, targets, message){
@@ -1235,9 +1247,10 @@ function markInvoicePaid(id){
   inv.appliedDiscountPct = a.pct; inv.appliedDiscountLabel = a.label;
   inv.status='مدفوعة'; inv.paidAt=nowIso();
   const c = STATE.clients.find(x=>x.id===inv.clientId);
-  if(c && c.paymentHold){ c.paymentHold=false; saveClients(); }
+  if(c && c.paymentHold && inv.type!=='extra'){ c.paymentHold=false; saveClients(); }
+  if(inv.type==='extra') activateExtra(inv.extraId, inv.paidAt);
   if(inv.bundleId) STATE.invoices.filter(i=>i.bundleId===inv.bundleId && i.id!==inv.id && !['مدفوعة','ملغاة'].includes(i.status)).forEach(i=>{ const b=invoiceAmounts(i); i.appliedDiscountPct=b.pct; i.appliedDiscountLabel=b.label; i.status='مدفوعة'; i.paidAt=inv.paidAt; });
-  logAudit(inv.clientId, 'تأكيد دفع فاتورة', inv.bundleId ? `${inv.priceLabel||'عرض'} — ${(bundleOf(inv)||[]).reduce((t,i)=>t+invoiceAmounts(i).total,0)} ${BILLING.currency} عن ${inv.bundleSize} شهور` : `${inv.type==='ads'?'ميزانية إعلانات':'رسوم الوكالة'} — ${a.total} ${BILLING.currency} (${a.label})`);
+  logAudit(inv.clientId, 'تأكيد دفع فاتورة', inv.bundleId ? `${inv.priceLabel||'عرض'} — ${(bundleOf(inv)||[]).reduce((t,i)=>t+invoiceAmounts(i).total,0)} ${BILLING.currency} عن ${inv.bundleSize} شهور` : `${inv.type==='ads'?'ميزانية إعلانات':(inv.type==='extra'?'خدمة إضافية':'رسوم الوكالة')} — ${a.total} ${BILLING.currency} (${a.label})`);
   if(a.pct>0) pushNotification(inv.clientId, ['marketing_manager'], `العميل ${c?c.company:''} دفع مبكراً وحصل على ${a.label} — أثر الخصم مسجّل في الربحية.`);
   saveInvoices(); render();
 }
@@ -2266,6 +2279,8 @@ async function loadAll(){
   catch(e){ STATE.files = []; await appStore().set('agency_files', JSON.stringify(STATE.files), true); }
   try{ const ld = await appStore().get('agency_leads', true); STATE.leads = JSON.parse(ld.value); }
   catch(e){ STATE.leads = seedLeads(); await appStore().set('agency_leads', JSON.stringify(STATE.leads), true); }
+  try{ const exr = await appStore().get('agency_extras', true); STATE.extras = JSON.parse(exr.value) || []; }
+  catch(e){ STATE.extras = []; await appStore().set('agency_extras', JSON.stringify(STATE.extras), true); }
   try{ const cx = await appStore().get('agency_complaints', true); STATE.complaints = JSON.parse(cx.value); }
   catch(e){ STATE.complaints = []; await appStore().set('agency_complaints', JSON.stringify(STATE.complaints), true); }
   try{ const nt = await appStore().get('agency_notifications', true); STATE.notifications = JSON.parse(nt.value); }
@@ -2355,6 +2370,7 @@ async function loadAll(){
     if(!L || isExec()) recordCapacity();
     if(!L || myRole()==='ceo') weeklyReportTick();
     if(!L || (STATE.currentRole && STATE.currentRole!=='client')) adsRhythmTick();
+    if(!L || (STATE.currentRole && STATE.currentRole!=='client')) extrasTick();
     if(!L || ['ceo','marketing_manager','sales'].includes(myRole())) checkLeadFollowups();
   }catch(e){ console.warn('biz tick', e); }
   STATE.loaded = true; render();
@@ -2367,6 +2383,7 @@ async function saveMetrics(){ try{ await appStore().set('agency_metrics', JSON.s
 async function savePosts(){ try{ await appStore().set('agency_posts', JSON.stringify(STATE.posts), true); }catch(e){console.error(e);} }
 async function saveFiles(){ try{ await appStore().set('agency_files', JSON.stringify(STATE.files), true); }catch(e){console.error(e);} }
 async function saveLeads(){ try{ await appStore().set('agency_leads', JSON.stringify(STATE.leads), true); }catch(e){console.error(e);} }
+async function saveExtras(){ try{ await appStore().set('agency_extras', JSON.stringify(STATE.extras||[]), true); }catch(e){console.error(e);} }
 async function saveComplaints(){ try{ await appStore().set('agency_complaints', JSON.stringify(STATE.complaints), true); }catch(e){console.error(e);} }
 async function saveNotifications(){ try{ await appStore().set('agency_notifications', JSON.stringify(STATE.notifications), true); }catch(e){console.error(e);} }
 async function saveComments(){ try{ await appStore().set('agency_comments', JSON.stringify(STATE.comments), true); }catch(e){console.error(e);} }
@@ -2494,6 +2511,19 @@ const PKG_SERVICES = {
   digital: {meta_ads:'', ad_creatives:'', ad_copy:'', tracking:'', weekly_update:'', monthly_report:''},
 };
 const NC_ROLES = ['account_manager','media_buyer','designer','photographer','video_editor'];
+function isDigital(c){ return !!c && c.package==='digital'; }
+/* who can be assigned on a client: digital = media buyer only (the marketing manager supervises, the CEO sees all) */
+function clientTeamDepts(c){ return isDigital(c) ? DEPARTMENTS.filter(d=>d.key==='media_buyer') : DEPARTMENTS.filter(d=>d.key!=='marketing_manager'); }
+function digitalSupervisionRows(c){
+  const mms=STATE.team.filter(m=>m.role==='marketing_manager' && m.active!==false);
+  return `<div><label>مدير التسويق (إشراف)</label><select onchange="assignMember('${c.id}','marketing_manager', this.value)"><option value="">— غير محدد —</option>${mms.map(m=>`<option value="${m.id}" ${c.assigned.marketing_manager===m.id?'selected':''}>${esc(m.name)}</option>`).join('')}</select></div>
+    <div><label>المدير التنفيذي</label><div style="padding-top:8px; font-size:13px; font-weight:700;">يطّلع على كل شي تلقائياً</div></div>`;
+}
+function ncRoles(d){
+  if(d.pkg==='digital') return ['media_buyer','marketing_manager'];
+  const content = serviceTypeOf(Object.keys(d.services).filter(k=>d.services[k].on))!=='ads_only';
+  return NC_ROLES.filter(r=>content || (r!=='photographer' && r!=='video_editor'));
+}
 function svcDef(k){ return SERVICE_CATALOG.find(x=>x.k===k); }
 function serviceTypeOf(keys){
   const g = new Set(keys.map(k=>(svcDef(k)||{}).g));
@@ -2548,10 +2578,11 @@ function ncPackage(pkg){
   ncAutoTeam(); render();
 }
 function ncAutoTeam(){
-  const d=ncDraft(), content = serviceTypeOf(Object.keys(d.services).filter(k=>d.services[k].on))!=='ads_only';
-  NC_ROLES.forEach(r=>{
-    if(!content && (r==='photographer'||r==='video_editor')){ d.team[r]=''; return; }
+  const d=ncDraft(), roles=ncRoles(d);
+  NC_ROLES.concat(['marketing_manager']).forEach(r=>{
+    if(!roles.includes(r)){ d.team[r]=''; return; }
     if(d.team[r] && STATE.team.some(m=>m.id===d.team[r])) return;
+    if(r==='marketing_manager'){ const m=STATE.team.find(x=>x.role==='marketing_manager' && x.active!==false); d.team[r]=m?m.id:''; return; }
     const m=suggestAssignee(r, d.pkg||'basic'); d.team[r]=m?m.id:'';
   });
 }
@@ -2619,8 +2650,8 @@ function renderNewClientForm(){
     ${d.pkg?`<p class="hint">نوع الخدمة: <b>${SERVICES[type]}</b>${type==='ads_only'?' — يشتغل على إيقاع متابعة الحملات بدل مسار المحتوى.':''}</p>`:''}</div>
   <div class="nc-step"><h4><span class="nc-num">4</span>الفريق المسؤول</h4>
     <div class="form-grid">
-      ${NC_ROLES.filter(r=>content || (r!=='photographer' && r!=='video_editor')).map(r=>`<div class="field"><label>${deptLabel(r)}${r==='account_manager'?' *':''}</label><select onchange="ncTeam('${r}', this.value)">${memberOpts(r, d.team[r]||'')}</select></div>`).join('')}
-    </div><p class="hint">${STATE.team.some(m=>m.role==='account_manager'&&m.active!==false)?'النظام يقترح الأقل ضغطاً — غيّره إذا تبي.':'ما في مدير حسابات مسجّل بعد — تقدر تضيف العميل الحين وتسند الفريق بعدين من «إعدادات العميل والفريق».'}</p></div>
+      ${ncRoles(d).map(r=>`<div class="field"><label>${r==='marketing_manager'?'مدير التسويق (إشراف)':deptLabel(r)}${(r==='account_manager'&&d.pkg!=='digital')||(r==='media_buyer'&&d.pkg==='digital')?' *':''}</label><select onchange="ncTeam('${r}', this.value)">${memberOpts(r, d.team[r]||'')}</select></div>`).join('')}
+    </div><p class="hint">${d.pkg==='digital'?'باقة الديجيتال: مشتري الإعلانات ينفّذ ويتواصل مع العميل، ومدير التسويق يشرف، والمدير التنفيذي يطّلع على كل شي.':(STATE.team.some(m=>m.role==='account_manager'&&m.active!==false)?'النظام يقترح الأقل ضغطاً — غيّره إذا تبي.':'ما في مدير حسابات مسجّل بعد — تقدر تضيف العميل الحين وتسند الفريق بعدين من «إعدادات العميل والفريق».')}</p></div>
   <div class="nc-step"><h4><span class="nc-num">5</span>من وين جا العميل؟</h4>
     <div class="form-grid">
       <div class="field"><label>مصدر العميل *</label><select onchange="ncSet('source', this.value, true)"><option value="">— اختر —</option>${LEAD_SOURCES.map(x=>opt(x,x,d.source)).join('')}</select></div>
@@ -2643,7 +2674,8 @@ function addClient(){
   if(d.pkg && !pr.off && !(Number(d.price)>0)) err.push('اكتب السعر الشهري.');
   if(pr && pr.off && pr.total<=0) err.push('الخصم الإضافي أكبر من سعر العرض.');
   if(d.pkg && !keys.length) err.push('اختر خدمة وحدة على الأقل.');
-  if(!d.team.account_manager && STATE.team.some(m=>m.role==='account_manager' && m.active!==false)) err.push('حدد مدير الحساب.');
+  if(d.pkg==='digital'){ if(!d.team.media_buyer && STATE.team.some(m=>m.role==='media_buyer' && m.active!==false)) err.push('حدد مشتري الإعلانات المسؤول.'); }
+  else if(!d.team.account_manager && STATE.team.some(m=>m.role==='account_manager' && m.active!==false)) err.push('حدد مدير الحساب.');
   if(!d.source) err.push('حدد مصدر العميل.');
   if(!d.salesOwner) err.push('حدد صاحب البيعة، أو اختر «لا أحد».');
   if(company && STATE.clients.some(c=>(c.company||'').trim()===company)) err.push('في عميل مسجّل بنفس اسم الشركة.');
@@ -2651,7 +2683,8 @@ function addClient(){
   const c = buildClient(name, company), type=serviceTypeOf(keys), start=d.start||today();
   c.package=d.pkg; c.phone=(d.phone||'').trim(); c.service=type;
   if(type==='ads_only') c.stageIndex = WORKFLOW_STAGES.length;
-  NC_ROLES.forEach(r=>{ c.assigned[r] = d.team[r] || null; });
+  const roles=ncRoles(d);
+  NC_ROLES.concat(['marketing_manager']).forEach(r=>{ c.assigned[r] = roles.includes(r) ? (d.team[r] || null) : null; });
   if(type==='ads_only'){ c.assigned.photographer=null; c.assigned.video_editor=null; }
   c.salesOwner = d.salesOwner==='__none__' ? null : d.salesOwner;
   const owner = STATE.team.find(m=>m.id===c.salesOwner); c.assigned.sales = owner && owner.role==='sales' ? owner.id : null;
@@ -2772,6 +2805,142 @@ function renderSourcesCard(){
   return `<div class="card"><h3>من وين يجون العملاء؟</h3>${bizTable(['المصدر','العملاء'].concat(money?['القيمة الشهرية']:[]), Object.entries(by).sort((a,b)=>b[1].n-a[1].n).map(([k,r])=>`<tr><td>${esc(k)}</td><td>${r.n}</td>${money?`<td>${kd(r.v)}</td>`:''}</tr>`))}</div>`;
 }
 
+/* ============== extra services (outside the package) ==============
+   ordered for one client · separate invoice · work starts only after payment is confirmed ·
+   one responsible person · a deadline counted from the payment day · late delivery = KPI lateDelivery */
+const EXTRA_STATUS = {awaiting_payment:{t:'بانتظار تأكيد الدفع', cls:'internal', i:'💳'}, in_progress:{t:'قيد التنفيذ', cls:'internal', i:'⏳'}, done:{t:'تم التسليم', cls:'client-visible', i:'✅'}, cancelled:{t:'ملغاة', cls:'', i:'✕'}};
+function extraLate(x){ return x.status==='in_progress' && x.deadline && today()>x.deadline; }
+function extraClientDate(x){ return x.startAt ? dayShift(x.startAt, Math.ceil((Number(x.days)||1)*1.2)) : null; }   /* client-facing dates carry the +20% buffer */
+function extraInvoice(x){ return STATE.invoices.find(i=>i.type==='extra' && i.extraId===x.id && i.status!=='ملغاة'); }
+function canManageExtras(){ return ['ceo','marketing_manager'].includes(myRole()); }
+function addExtra(clientId){
+  if(!canManageExtras()){ alert('طلب خدمة إضافية من صلاحية الرئيس التنفيذي ومدير التسويق.'); return; }
+  const c=STATE.clients.find(x=>x.id===clientId); if(!c) return;
+  const g=k=>((document.getElementById('ex-'+k+'-'+clientId)||{}).value||'').trim();
+  const title=g('title'), price=parseFloat(g('price')), days=parseInt(g('days'),10), memberId=g('member');
+  const err=[]; if(!title) err.push('اكتب اسم الخدمة.'); if(!(price>0)) err.push('اكتب سعر الخدمة.'); if(!(days>0)) err.push('حدد مدة التنفيذ بالأيام.'); if(!memberId) err.push('اختر المسؤول عن التنفيذ.');
+  if(err.length){ alert(err.join('\n')); return; }
+  const x={id:uid('ex'), clientId, clientName:c.company, memberId, title, details:g('details'), price, days, status:'awaiting_payment',
+    createdAt:nowIso(), createdBy:(STATE.currentMember&&STATE.currentMember.name)||roleLabelOrClient(myRole()), paidAt:null, startAt:null, deadline:null, doneAt:null, deliveryNote:'', lateLogged:false};
+  STATE.extras.unshift(x);
+  logAudit(clientId,'طلب خدمة إضافية', `${title} — ${price} ${BILLING.currency} · ${days} يوم · المسؤول: ${memberName(memberId)}`);
+  pushNotification(clientId, ['finance','ceo'], `💳 خدمة إضافية بانتظار الدفع: «${title}» لـ ${c.company} — ${price} ${BILLING.currency}. أكّد الدفع لما يوصل عشان يبدأ التنفيذ.`);
+  pushNotification(clientId, ['client'], `طلبكم «${title}» مسجّل — ${price} ${BILLING.currency}. نبدأ التنفيذ مباشرة بعد تأكيد الدفع.`);
+  saveExtras();
+  if(can('manageInvoices')) autoGenerateInvoices();
+  showToast('✅ انسجلت الخدمة الإضافية — تبدأ بعد تأكيد الدفع'); render();
+}
+/* invoices for extras are written by whoever can write invoices (CEO / finance) — same pattern as monthly invoices */
+function syncExtraInvoices(){
+  let changed=false;
+  (STATE.extras||[]).forEach(x=>{
+    const inv=STATE.invoices.find(i=>i.type==='extra' && i.extraId===x.id);
+    if(x.status==='awaiting_payment' && !inv){
+      STATE.invoices.push({id:uid('inv'), clientId:x.clientId, month:(x.createdAt||nowIso()).slice(0,7), type:'extra', extraId:x.id, baseAmount:Number(x.price)||0, status:'غير مدفوعة',
+        firstMonth:false, fixedPrice:true, priceLabel:'خدمة إضافية: '+x.title, dueDate:today(), paidAt:null, receiptLink:'', ceoDiscountPct:0, appliedDiscountPct:0, appliedDiscountLabel:'', lateReason:'', createdAt:nowIso()});
+      changed=true;
+    }
+    if(x.status==='cancelled' && inv && !['مدفوعة','ملغاة'].includes(inv.status)){ inv.status='ملغاة'; changed=true; }
+  });
+  return changed;
+}
+function activateExtra(extraId, paidAt){
+  const x=(STATE.extras||[]).find(e=>e.id===extraId); if(!x || x.status!=='awaiting_payment') return;
+  x.status='in_progress'; x.paidAt=paidAt||nowIso(); x.startAt=today(); x.deadline=dayShift(today(), Number(x.days)||1);
+  const m=STATE.team.find(t=>t.id===x.memberId);
+  if(m) pushNotification(null, [m.role], `🧩 ${m.name}: بدأت خدمة إضافية لـ ${x.clientName} — «${x.title}». الدفع تأكّد، والتسليم قبل ${x.deadline}.`);
+  pushNotification(x.clientId, ['client'], `تم تأكيد الدفع وبدأنا العمل على «${x.title}» — موعد التسليم المتوقع ${extraClientDate(x)}.`);
+  logAudit(x.clientId,'بدء خدمة إضافية بعد الدفع', `${x.title} — التسليم قبل ${x.deadline}`);
+  saveExtras();
+}
+function confirmExtraPayment(extraId){
+  if(!can('manageInvoices')){ alert('تأكيد الدفع من صلاحية المالية والرئيس التنفيذي.'); return; }
+  const x=(STATE.extras||[]).find(e=>e.id===extraId); if(!x) return;
+  if(!extraInvoice(x)){ syncExtraInvoices(); saveInvoices(); }
+  const inv=extraInvoice(x); if(inv) markInvoicePaid(inv.id); else { activateExtra(extraId); render(); }
+}
+function markExtraDone(extraId){
+  const x=(STATE.extras||[]).find(e=>e.id===extraId); if(!x || x.status!=='in_progress') return;
+  if(!(canManageExtras() || x.memberId===STATE.currentMemberId)){ alert('يسلّمها المسؤول عنها أو الإدارة.'); return; }
+  const note=((document.getElementById('ex-note-'+extraId)||{}).value||'').trim();
+  if(note.length<5){ alert('اكتب وش سلّمت وين (رابط الملف أو ملاحظة قصيرة).'); return; }
+  x.status='done'; x.doneAt=nowIso(); x.deliveryNote=note;
+  if(x.deadline && today()>x.deadline && !x.lateLogged){ x.lateLogged=true; logKpi(x.memberId, x.clientId, 'lateDelivery', KPI_RULES.lateDelivery, `تأخر تسليم الخدمة الإضافية «${x.title}» لـ ${x.clientName} (كان قبل ${x.deadline})`); }
+  pushNotification(x.clientId, ['marketing_manager'], `✅ تم تسليم «${x.title}» لـ ${x.clientName} — ${memberName(x.memberId)}.`);
+  pushNotification(x.clientId, ['client'], `✅ تم تسليم «${x.title}».`);
+  logAudit(x.clientId,'تسليم خدمة إضافية', `${x.title} — ${note.slice(0,60)}`);
+  saveExtras(); render();
+}
+function cancelExtra(extraId){
+  if(!canManageExtras()){ alert('الإلغاء من صلاحية الإدارة.'); return; }
+  const x=(STATE.extras||[]).find(e=>e.id===extraId); if(!x || x.status==='done' || x.status==='cancelled') return;
+  if(!window.confirm(`إلغاء «${x.title}»؟${x.status==='in_progress'?'\nالعميل دفع — رتّب الاسترجاع أو البديل معه.':''}`)) return;
+  x.status='cancelled';
+  if(can('manageInvoices') && syncExtraInvoices()) saveInvoices();
+  logAudit(x.clientId,'إلغاء خدمة إضافية', x.title); saveExtras(); render();
+}
+/* reminders for the person doing the work, and the late rule (written once, from a management session) */
+function extrasTick(){
+  let dirty=false; const mgmt=['ceo','marketing_manager','finance'].includes(myRole()) || !window.AGENCY_LIVE;
+  (STATE.extras||[]).filter(x=>x.status==='in_progress' && x.deadline).forEach(x=>{
+    const m=STATE.team.find(t=>t.id===x.memberId);
+    if(m && dayShift(today(),1)===x.deadline) notifyOnce(null, [m.role], `⏰ ${m.name}: تذكير ودّي — «${x.title}» لـ ${x.clientName} موعد تسليمه بكرة (${x.deadline}). تحتاج مساعدة؟ كلّم مدير التسويق.`);
+    if(mgmt && extraLate(x) && !x.lateLogged){ x.lateLogged=true; dirty=true;
+      logKpi(x.memberId, x.clientId, 'lateDelivery', KPI_RULES.lateDelivery, `تأخر تسليم الخدمة الإضافية «${x.title}» لـ ${x.clientName} (كان قبل ${x.deadline})`);
+      pushNotification(x.clientId, ['marketing_manager'], `⛔ «${x.title}» لـ ${x.clientName} تأخر عن موعده (${x.deadline}) — المسؤول ${memberName(x.memberId)}.`); }
+  });
+  if(dirty) saveExtras();
+}
+function extraRow(x, opts){
+  const st=EXTRA_STATUS[x.status]||EXTRA_STATUS.awaiting_payment, late=extraLate(x), money=can('seePayments')||canManageExtras(), mine=x.memberId===STATE.currentMemberId;
+  const inv=extraInvoice(x);
+  return `<div class="ex-row ${late?'ex-late':''}">
+    <div class="ex-head"><div><b>${esc(x.title)}</b>${opts&&opts.showClient?` · <span class="hint" style="margin:0;">${esc(x.clientName)}</span>`:''}${x.details?`<div class="hint" style="margin:2px 0 0;">${esc(x.details)}</div>`:''}</div>
+      <span class="badge ${late?'risk':st.cls}">${st.i} ${late?'متأخرة':st.t}</span></div>
+    <div class="ex-meta"><span>👤 ${esc(memberName(x.memberId))}</span><span>⏱ ${x.days} يوم${x.deadline?' · التسليم قبل <b>'+x.deadline+'</b>':' من تأكيد الدفع'}</span>${money?`<span>💵 ${kd(x.price)}${inv?' · فاتورة '+(inv.status==='مدفوعة'?'مدفوعة':'بانتظار الدفع'):''}</span>`:''}${x.doneAt?`<span>✅ ${x.doneAt.slice(0,10)}${x.deliveryNote?' — '+esc(x.deliveryNote):''}</span>`:''}</div>
+    <div class="ex-actions">
+      ${x.status==='awaiting_payment'&&can('manageInvoices')?`<button class="btn btn-sm btn-success" onclick="confirmExtraPayment('${x.id}')">✅ تأكيد دفع العميل</button>`:''}
+      ${x.status==='awaiting_payment'&&!can('manageInvoices')?`<span class="hint" style="margin:0;">لا يبدأ التنفيذ قبل تأكيد الدفع من المالية.</span>`:''}
+      ${x.status==='in_progress'&&(mine||canManageExtras())?`<input id="ex-note-${x.id}" placeholder="وش سلّمت؟ (رابط أو ملاحظة)"/><button class="btn btn-sm" onclick="markExtraDone('${x.id}')">تم التسليم</button>`:''}
+      ${(x.status==='awaiting_payment'||x.status==='in_progress')&&canManageExtras()?`<button class="btn btn-sm btn-danger-ghost" onclick="cancelExtra('${x.id}')">إلغاء</button>`:''}
+    </div></div>`;
+}
+function renderClientExtras(c){
+  const list=(STATE.extras||[]).filter(x=>x.clientId===c.id);
+  const team=STATE.team.filter(m=>m.active!==false);
+  const form = canManageExtras() ? `<div class="gate-box" style="margin-top:10px;"><p class="hint" style="margin-top:0; font-weight:700;">طلب خدمة إضافية خارج الباقة</p>
+    <div class="form-grid">
+      <div class="field"><label>الخدمة *</label><input id="ex-title-${c.id}" placeholder="مثال: فيديو إعلاني إضافي / حملة للعيد"/></div>
+      <div class="field"><label>السعر (${BILLING.currency}) *</label><input id="ex-price-${c.id}" type="number" min="0"/></div>
+      <div class="field"><label>مدة التنفيذ بالأيام *</label><input id="ex-days-${c.id}" type="number" min="1" placeholder="تبدأ من يوم تأكيد الدفع"/></div>
+      <div class="field"><label>المسؤول عن التنفيذ *</label><select id="ex-member-${c.id}"><option value="">— اختر —</option>${team.map(m=>`<option value="${m.id}">${esc(m.name)} — ${deptLabel(m.role)}</option>`).join('')}</select></div>
+      <div class="field" style="grid-column:1/-1;"><label>التفاصيل</label><input id="ex-details-${c.id}" placeholder="وش المطلوب بالضبط؟"/></div>
+    </div>
+    <button class="btn btn-sm" style="margin-top:8px;" onclick="addExtra('${c.id}')">+ تسجيل الطلب وإصدار فاتورته</button>
+    <p class="hint">فاتورة منفصلة عن الباقة. التنفيذ يبدأ بعد تأكيد الدفع، والمدة تُحسب من يوم الدفع، والتأخير يُحسب على المسؤول.</p></div>` : '';
+  return `${list.length?list.map(x=>extraRow(x)).join(''):'<p class="hint" style="margin:0;">لا توجد خدمات إضافية لهذا العميل.</p>'}${form}`;
+}
+function renderMyExtras(){
+  const mine=(STATE.extras||[]).filter(x=>x.memberId===STATE.currentMemberId && (x.status==='in_progress'||x.status==='awaiting_payment'));
+  if(!mine.length) return '';
+  return `<div class="section-title">🧩 خدمات إضافية مطلوبة منك <span class="count">${mine.filter(x=>x.status==='in_progress').length}</span></div>${mine.map(x=>`<div class="card">${extraRow(x,{showClient:true})}</div>`).join('')}`;
+}
+function renderPortalExtras(c){
+  const list=(STATE.extras||[]).filter(x=>x.clientId===c.id && x.status!=='cancelled');
+  if(!list.length) return '';
+  return `<div class="card"><h3>🧩 خدماتكم الإضافية</h3>${list.map(x=>`<div style="display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px;">
+    <span><b>${esc(x.title)}</b>${x.details?' — '+esc(x.details):''}</span>
+    <span>${x.status==='awaiting_payment'?`💳 بانتظار الدفع — ${kd(x.price)} · نبدأ مباشرة بعد الدفع`:(x.status==='in_progress'?`⏳ قيد التنفيذ — التسليم المتوقع ${extraClientDate(x)}`:`✅ تم التسليم ${(x.doneAt||'').slice(0,10)}`)}</span></div>`).join('')}</div>`;
+}
+function renderFinanceExtras(){
+  const inv=STATE.invoices.filter(i=>i.type==='extra' && i.status!=='ملغاة').sort((a,b)=>(b.createdAt||'').localeCompare(a.createdAt||''));
+  if(!inv.length) return '';
+  return `<div class="section-title">🧩 فواتير الخدمات الإضافية <span class="count">${inv.filter(i=>i.status!=='مدفوعة').length} بانتظار الدفع</span></div>
+  ${inv.slice(0,30).map(i=>{ const c=STATE.clients.find(x=>x.id===i.clientId), x=(STATE.extras||[]).find(e=>e.id===i.extraId);
+    return `<div class="card"><div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;"><div><b>${c?esc(c.company):(x?esc(x.clientName):'—')}</b> — ${esc(x?x.title:i.priceLabel)}<br/><span class="hint" style="margin:0;">المسؤول: ${x?esc(memberName(x.memberId)):'—'} · ${x?x.days+' يوم من الدفع':''}</span></div>
+      <div style="text-align:left;"><b style="font-size:16px;">${kd(invoiceAmounts(i).total)}</b><br/>${i.status==='مدفوعة'?`<span class="badge client-visible">مدفوعة — التنفيذ بدأ</span>`:`<button class="btn btn-sm btn-success" onclick="markInvoicePaid('${i.id}')">✅ تأكيد الدفع وبدء التنفيذ</button>`}</div></div></div>`; }).join('')}`;
+}
+
 /* ============== clients ============== */
 function buildClient(name, company){
   return {
@@ -2804,7 +2973,13 @@ function assignMember(clientId, dept, memberId){ if(!can('manageTeam')){ alert('
 }
 function setClientPackage(clientId, pkg){ if(!can('manageTeam')){ alert('هذا الإجراء من صلاحية الإدارة فقط.'); return; }
   const c = STATE.clients.find(x=>x.id===clientId); if(!c) return;
-  const old = c.package; c.package = pkg;
+  const old = c.package;
+  if(pkg==='digital' && old!=='digital'){
+    if(!window.confirm(`تحويل ${c.company} إلى باقة الديجيتال ماركتنج؟\n- يصير «إدارة حملات فقط» (يتوقف مسار المحتوى)\n- الفريق: مشتري الإعلانات + مدير التسويق + المدير التنفيذي\n- يُلغى إسناد مدير الحساب والمصمم والمصور والمونتير`)){ render(); return; }
+    ['account_manager','designer','photographer','video_editor'].forEach(r=>{ c.assigned[r]=null; if(c.backups) c.backups[r]=null; });
+    c.service='ads_only'; c.stageIndex=WORKFLOW_STAGES.length;
+  }
+  c.package = pkg;
   const priceNum = pkgPrice(pkg);
   if(!c.contract && (!c.monthlyRevenue || c.monthlyRevenue===pkgPrice(old))) c.monthlyRevenue = priceNum;
   logAudit(clientId, 'تغيير الباقة', `من ${PACKAGES[old]?PACKAGES[old].label:old} إلى ${PACKAGES[pkg].label}`);
@@ -3479,7 +3654,7 @@ function renderClients(){
     return `
     <div class="client-card">
       <div class="client-top">
-        <div><div class="client-name">${esc(c.company)}</div><div class="client-company">Account Manager: ${c.assigned.account_manager?esc(memberName(c.assigned.account_manager)):'— غير محدد —'}</div></div>
+        <div><div class="client-name">${esc(c.company)}</div><div class="client-company">${isDigital(c)?`Media Buyer: ${c.assigned.media_buyer?esc(memberName(c.assigned.media_buyer)):'— غير محدد —'}`:`Account Manager: ${c.assigned.account_manager?esc(memberName(c.assigned.account_manager)):'— غير محدد —'}`}</div></div>
         <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
           <span class="pkg-badge pkg-${c.package}">${PACKAGES[c.package].label}</span>
           ${c.contract&&c.contract.offer?`<span class="badge internal">🎁 ${offerUntilText(c)}</span>`:''}
@@ -3498,15 +3673,18 @@ function renderClients(){
       </div>
       ${pipelineHTML(c)}
       ${fold('ct-'+c.id, '📄 العقد والخدمات'+(c.contract?'':' — غير مسجّل'), renderContractCard(c))}
+      ${(()=>{ const ex=(STATE.extras||[]).filter(x=>x.clientId===c.id), open=ex.filter(x=>x.status==='awaiting_payment'||x.status==='in_progress').length, late=ex.filter(extraLate).length;
+        return fold('ex-'+c.id, '🧩 خدمات إضافية (خارج الباقة)'+(open?` — ${open} مفتوحة`:'')+(late?` · ${late} متأخرة`:''), renderClientExtras(c)); })()}
       ${can('manageTeam')?fold('cs-'+c.id,'إعدادات العميل والفريق',`<div class="assign-grid">
         <div><label>خصم التجديد 2/5/30 (قرار CEO)</label><div style="padding-top:4px;"><span class="badge ${c.applyRenewalDiscount!==false?'client-visible':'risk'}">${c.applyRenewalDiscount!==false?'مفعّلة':'معطّلة'}</span> <button class="btn btn-sm btn-ghost" onclick="toggleRenewalDiscount('${c.id}')">${c.applyRenewalDiscount!==false?'إيقاف':'تفعيل'}</button></div></div>
         <div><label>ميزانية الإعلانات الشهرية (${BILLING.currency}) — فاتورة منفصلة</label><input type="number" value="${c.adBudget||0}" onchange="setClientAdBudget('${c.id}', this.value)" style="width:100%; padding:8px 10px; border-radius:8px; border:1.5px solid var(--line); font-size:13px;"/></div>
-        <div><label>نوع الخدمة</label><select onchange="setClientService('${c.id}', this.value)">${Object.entries(SERVICES).map(([k,v])=>`<option value="${k}" ${(c.service||'social_media')===k?'selected':''}>${v}</option>`).join('')}</select></div>
+        <div><label>نوع الخدمة</label><select onchange="setClientService('${c.id}', this.value)" ${isDigital(c)?'disabled title="باقة الديجيتال = إدارة حملات فقط"':''}>${Object.entries(SERVICES).map(([k,v])=>`<option value="${k}" ${(c.service||'social_media')===k?'selected':''}>${v}</option>`).join('')}</select></div>
         <div><label>الباقة (Package)</label><select onchange="setClientPackage('${c.id}', this.value)">${PACKAGE_KEYS.map(k=>`<option value="${k}" ${c.package===k?'selected':''}>${PACKAGES[k].label} — ${pkgPriceLabel(k)}</option>`).join('')}</select></div>
-        ${DEPARTMENTS.filter(d=>d.key!=='marketing_manager').map(d=>`<div><label>${d.label}${d.key==='account_manager'?' (Primary)':''}</label><select onchange="assignMember('${c.id}','${d.key}', this.value)" ${d.key==='account_manager'?'disabled title="استخدم إجراء Change Account Manager أدناه"':''}><option value="">— غير محدد —</option>${STATE.team.filter(m=>m.role===d.key).map(m=>`<option value="${m.id}" ${c.assigned[d.key]===m.id?'selected':''}>${m.name}</option>`).join('')}</select></div>`).join('')}
-        ${DEPARTMENTS.filter(d=>d.key!=='marketing_manager' && d.key!=='account_manager').map(d=>`<div><label>${d.label} (Backup)</label><select onchange="setBackup('${c.id}','${d.key}', this.value)"><option value="">— بدون احتياطي —</option>${STATE.team.filter(m=>m.role===d.key).map(m=>`<option value="${m.id}" ${c.backups[d.key]===m.id?'selected':''}>${m.name}</option>`).join('')}</select></div>`).join('')}
+        ${clientTeamDepts(c).map(d=>`<div><label>${d.label}${d.key==='account_manager'?' (Primary)':''}</label><select onchange="assignMember('${c.id}','${d.key}', this.value)" ${d.key==='account_manager'?'disabled title="استخدم إجراء Change Account Manager أدناه"':''}><option value="">— غير محدد —</option>${STATE.team.filter(m=>m.role===d.key).map(m=>`<option value="${m.id}" ${c.assigned[d.key]===m.id?'selected':''}>${m.name}</option>`).join('')}</select></div>`).join('')}
+        ${clientTeamDepts(c).filter(d=>d.key!=='account_manager').map(d=>`<div><label>${d.label} (Backup)</label><select onchange="setBackup('${c.id}','${d.key}', this.value)"><option value="">— بدون احتياطي —</option>${STATE.team.filter(m=>m.role===d.key).map(m=>`<option value="${m.id}" ${c.backups[d.key]===m.id?'selected':''}>${m.name}</option>`).join('')}</select></div>`).join('')}
+        ${isDigital(c)?digitalSupervisionRows(c):''}
       </div>
-      <div class="gate-box">
+      ${isDigital(c)?`<p class="hint">باقة الديجيتال: مشتري الإعلانات ينفّذ ويتواصل مع العميل، ومدير التسويق يشرف، والمدير التنفيذي يطّلع على كل شي. أي شغل خارج الباقة يكون من «خدمات إضافية».</p>`:`<div class="gate-box">
         <p class="hint" style="margin-top:0; font-weight:700;">Change Account Manager (إجراء رسمي)</p>
         <div class="form-grid">
           <div class="field"><label>مدير الحساب الجديد</label><select id="new-am-${c.id}"><option value="">اختر...</option>${STATE.team.filter(m=>m.role==='account_manager').map(m=>`<option value="${m.id}">${m.name}</option>`).join('')}</select></div>
@@ -3514,7 +3692,7 @@ function renderClients(){
         </div>
         <label style="display:flex; align-items:center; gap:6px; font-size:12px; margin:6px 0;"><input type="checkbox" id="am-notify-client-${c.id}"/> إشعار العميل بالتغيير</label>
         <button class="btn btn-sm" onclick="changeAccountManager('${c.id}')">تنفيذ التغيير</button>
-      </div>`):`<div class="assign-grid">${DEPARTMENTS.filter(d=>d.key!=='marketing_manager').map(d=>`<div><label>${d.label}</label><div style="font-weight:700; font-size:13px;">${c.assigned[d.key]?esc(memberName(c.assigned[d.key])):'—'}</div></div>`).join('')}</div>`}
+      </div>`}`):`<div class="assign-grid">${(isDigital(c)?DEPARTMENTS.filter(d=>d.key==='media_buyer'||d.key==='marketing_manager'):DEPARTMENTS.filter(d=>d.key!=='marketing_manager')).map(d=>`<div><label>${d.label}</label><div style="font-weight:700; font-size:13px;">${c.assigned[d.key]?esc(memberName(c.assigned[d.key])):'—'}</div></div>`).join('')}</div>`}
       ${fold('cn-'+c.id, 'ملاحظات العميل ('+c.notes.length+')', `
       <div class="notes-list">
         <div style="display:flex; gap:8px; margin-bottom:8px; flex-wrap:wrap;">
@@ -4623,6 +4801,7 @@ function renderFinance(){
     <div class="stat-card"><div class="num">${Math.round(totalDisc)}</div><div class="lbl">إجمالي الخصومات الممنوحة</div></div>
     <div class="stat-card"><div class="num">${Math.round(adInv.reduce((a,i)=>a+i.baseAmount,0))}</div><div class="lbl">ميزانيات إعلانات (منفصلة)</div></div>
   </div>
+  ${myRole()==='sales'?'':renderFinanceExtras()}
   <div class="section-title">فواتير رسوم الوكالة <span class="count">${agency.length}</span></div>
   ${agency.length===0?`<div class="empty">لا توجد فواتير — تُنشأ تلقائياً لكل عميل مع بداية الشهر</div>`:agency.sort((a,b)=>b.month.localeCompare(a.month)).map(inv=>{
     const c = STATE.clients.find(x=>x.id===inv.clientId); const a = invoiceAmounts(inv); const d = daysSinceDue(inv);
@@ -4977,7 +5156,7 @@ function renderMyWorkRouter(){
   else if(r==='media_buyer') extra = renderMediaBuyerWS();
   if(['account_manager','media_buyer'].includes(r)) extra = renderMyAdsToday() + renderWaiting(waitingOnUs(visibleClients().map(c=>c.id)), true) + extra;
   if(r==='media_buyer') extra += `<div class="section-title">🧪 مراجعة تغييرات حملاتي (14 يوماً)</div>${renderChangeReview(visibleClients().map(c=>c.id), true)}`;
-  return renderMyWork() + extra + renderMyHrPanel();
+  return renderMyExtras() + renderMyWork() + extra + renderMyHrPanel();
 }
 
 /* =====================================================================
@@ -5094,7 +5273,8 @@ function expensesFor(month){
 }
 function clientRevenue(c, month){
   const inv=STATE.invoices.find(i=>i.clientId===c.id && i.type==='agency' && i.month===month && i.status!=='ملغاة');
-  return inv ? invoiceAmounts(inv).total : 0;
+  const ex=STATE.invoices.filter(i=>i.clientId===c.id && i.type==='extra' && i.month===month && i.status!=='ملغاة').reduce((a,i)=>a+invoiceAmounts(i).total,0);
+  return (inv ? invoiceAmounts(inv).total : 0) + ex;
 }
 function clientLaborCost(c){
   let t=0;
@@ -5114,7 +5294,7 @@ function clientEconomics(c, month){
 }
 function pnl(month){
   if(STATE.closes[month]) return Object.assign({}, STATE.closes[month], {closed:true});
-  const inv = STATE.invoices.filter(i=>i.type==='agency' && i.month===month && i.status!=='ملغاة');
+  const inv = STATE.invoices.filter(i=>(i.type==='agency'||i.type==='extra') && i.month===month && i.status!=='ملغاة');
   let gross=0, disc=0, collected=0;
   inv.forEach(i=>{ const a=invoiceAmounts(i); gross+=a.base; disc+=a.discount; if(i.status==='مدفوعة') collected+=a.total; });
   const revenue = gross-disc;
@@ -6415,6 +6595,7 @@ function renderBonusAdmin(){
 const SERVICES = {social_media:'سوشال ميديا (محتوى)', ads_only:'إدارة حملات إعلانية فقط', both:'محتوى + حملات'};
 const RHYTHM = [
   {key:'daily',    label:'الفحص اليومي للحملات',        owner:'media_buyer',     every:'يوم عمل', due:'قبل 12:00 ظهراً'},
+  {key:'pulse',    label:'نبضة منتصف الأسبوع للعميل',     owner:'account_manager', every:'أسبوع', due:'الاثنين'},
   {key:'optimize', label:'تحسين أسبوعي (تغيير مُسجّل أو قرار عدم التغيير)', owner:'media_buyer', every:'أسبوع', due:'الخميس'},
   {key:'update',   label:'تحديث أسبوعي للعميل',          owner:'account_manager', every:'أسبوع', due:'الخميس 5:00 مساءً'},
   {key:'creative', label:'إعلان جديد (تجديد Creative)',   owner:'media_buyer',     every:'14 يوم', due:'كل أسبوعين'},
@@ -6428,6 +6609,9 @@ function isWorkDay(d){ const w=new Date(d).getDay(); return w!==5 && w!==6; }
 function weekStart(d){ const x=new Date(d||today()); x.setDate(x.getDate()-x.getDay()); return x.toISOString().slice(0,10); }   /* Sunday */
 function nowHourKw(){ return new Date().getHours(); }
 function rhythmOwner(c, role){ return c.assigned[role] || (role==='account_manager'? c.assigned.media_buyer : c.assigned.account_manager) || null; }
+/* digital-package clients have no account manager: the media buyer owns the client touch-points too */
+function rhythmOwnerRole(c, k){ return k.owner==='account_manager' && !c.assigned.account_manager ? 'media_buyer' : k.owner; }
+const RHYTHM_POLICY_SINCE = '2026-12-02';   /* supportive follow-up rules apply from this day */
 function setClientService(clientId, val){
   if(!can('manageTeam')){ alert('هذا الإجراء من صلاحية الإدارة فقط.'); return; }
   const c=STATE.clients.find(x=>x.id===clientId); if(!c || c.service===val) return;
@@ -6452,23 +6636,28 @@ function rhythmStatus(c){
   // weekly optimisation
   const ch=weekChanges(c,ws), none=AD(c).log.find(x=>x.type==='opt_none' && x.date>=ws);
   out.optimize = ch.length? {s:'done', t:`${ch.length} تغيير هذا الأسبوع`} : (none? {s:'done', t:'قرار: لا تغيير — '+none.note.slice(0,40)} : {s: dow>=4?'late':'due', t: dow>=4?'متأخر — لم يُسجّل تحسين هذا الأسبوع':'مطلوب قبل الخميس'});
+  // mid-week pulse (short WhatsApp note)
+  const pl=AD(c).log.find(x=>x.type==='pulse' && x.date>=ws);
+  out.pulse = pl? {s:'done', t:'أُرسلت '+pl.date} : (dow<1? {s:'upcoming', t:'موعدها الاثنين'} : {s: dow>=3?'late':'due', t: dow>=3?'فاتت نبضة هذا الأسبوع — أرسلها الحين':'مطلوبة الاثنين — رسالة قصيرة جاهزة'});
   // weekly client update
   const up=AD(c).log.find(x=>x.type==='update' && x.date>=ws);
   out.update = up? {s:'done', t:'أُرسل '+up.date} : {s: (dow>4||(dow===4&&h>=17))?'late':(dow>=3?'due':'upcoming'), t:(dow>4||(dow===4&&h>=17))?'متأخر — العميل لم يستلم تحديث الأسبوع':'مطلوب الخميس'};
   // creative refresh
   const lastCr=(STATE.campaignChanges||[]).filter(x=>x.clientId===c.id && x.type==='إعلان جديد (Creative)').sort((a,b)=>b.date.localeCompare(a.date))[0];
   const age= lastCr? Math.floor((new Date(t)-new Date(lastCr.date))/86400000) : null;
-  out.creative = age!=null && age<=14 ? {s:'done', t:`آخر إعلان جديد قبل ${age} يوم`} : {s: age==null||age>17?'late':'due', t: age==null?'لا يوجد إعلان جديد مسجّل':`آخر إعلان جديد قبل ${age} يوم`};
+  const created=(c.createdAt||'').slice(0,10), clientAge = created? Math.floor((new Date(t)-new Date(created))/86400000) : 999;
+  out.creative = age!=null && age<=14 ? {s:'done', t:`آخر إعلان جديد قبل ${age} يوم`} : (age==null && clientAge<14 ? {s:'upcoming', t:'أول تجديد للإعلانات بعد أسبوعين من البداية'} : {s: age==null||age>17?'late':'due', t: age==null?'لا يوجد إعلان جديد مسجّل':`آخر إعلان جديد قبل ${age} يوم`});
   // monthly report for last month
   const pm=monthAdd(curMonth(),-1), hasFile=STATE.campaignReports.some(r=>r.clientId===c.id && r.month===pm), rn=G(c).reportNotes[pm];
   const repDone = hasFile && rn && (rn.next||[]).filter(Boolean).length>=3;
-  out.report = repDone? {s:'done', t:`تقرير ${pm} جاهز`} : {s: Number(t.slice(8,10))>5?'late':'due', t: !hasFile?`ارفع ملف نتائج ${pm}`:`اكتب ملخص ${pm} و3 خطوات قادمة`};
+  out.report = repDone? {s:'done', t:`تقرير ${pm} جاهز`} : (created && created.slice(0,7)>pm ? {s:'upcoming', t:'أول تقرير شهري بداية الشهر الجاي'} : {s: Number(t.slice(8,10))>5?'late':'due', t: !hasFile?`ارفع ملف نتائج ${pm}`:`اكتب ملخص ${pm} و3 خطوات قادمة`});
   return out;
 }
 function rhythmCompliance(c, days){
-  const wd=workDaysBack(days||10).filter(d=>d<today() || dailyDone(c,d));
+  const created=(c.createdAt||'').slice(0,10);
+  const wd=workDaysBack(days||10).filter(d=>(d<today() || dailyDone(c,d)) && (!created || d>=created));
   const done=wd.filter(d=>dailyDone(c,d)).length;
-  return {days:wd.length, done, rate: wd.length? Math.round(done/wd.length*100) : 100, dots: workDaysBack(days||10).reverse().map(d=>({d, ok:!!dailyDone(c,d), today:d===today()}))};
+  return {days:wd.length, done, rate: wd.length? Math.round(done/wd.length*100) : 100, dots: workDaysBack(days||10).reverse().map(d=>({d, ok:!!dailyDone(c,d), today:d===today(), pre:!!created && d<created}))};
 }
 function lastActivity(c){
   const a=[...AD(c).log.map(x=>x.at||x.date), ...(STATE.campaignChanges||[]).filter(x=>x.clientId===c.id).map(x=>x.date)].sort().pop();
@@ -6512,29 +6701,66 @@ function sendWeeklyUpdate(clientId){
   AD(c).log.unshift({id:uid('ad'), type:'update', date:today(), at:nowIso(), by:STATE.currentMember?STATE.currentMember.name:'—', text});
   pushNotification(clientId, ['client'], 'تحديث أسبوعي جديد لحملاتكم متاح في البوابة.');
   logAudit(clientId,'إرسال التحديث الأسبوعي للعميل', text.slice(0,80));
-  saveClients(); render();
   try{ if(navigator.clipboard) navigator.clipboard.writeText(text).catch(()=>{}); }catch(e){}
+  openWhatsApp(c, text);
+  saveClients(); render();
 }
-/* daily tick: missed items become KPI events (once) and escalate to the manager */
+/* daily tick — help first:
+   · friendly reminders to whoever owns the item (no penalty)
+   · the marketing manager hears about it only when the daily check is missed two work days in a row
+   · KPI is touched only when it becomes a pattern: 3+ missed daily checks in one week, or the weekly update missed two weeks running */
 function adsRhythmTick(){
-  let dirty=false;
+  let dirty=false; const t=today(), h=nowHourKw(), dow=new Date(t).getDay(), ws=weekStart(t);
   STATE.clients.filter(adsRhythmOn).forEach(c=>{
-    const A=AD(c), mb=rhythmOwner(c,'media_buyer'), am=rhythmOwner(c,'account_manager');
-    workDaysBack(6).filter(d=>d<today()).forEach(d=>{
-      const k='missDaily_'+d; if(A.flags[k] || dailyDone(c,d)) return;
-      if((c.createdAt||'').slice(0,10)>d) return;
-      A.flags[k]=true; dirty=true;
-      if(mb) logKpi(mb, c.id, 'lateDelivery', KPI_RULES.lateDelivery, `فاتَ الفحص اليومي لحملات ${c.company} (${d})`);
-      pushNotification(c.id, ['marketing_manager'], `فاتَ الفحص اليومي لحملات ${c.company} بتاريخ ${d}.`);
+    const A=AD(c), mb=rhythmOwner(c,'media_buyer'), am=rhythmOwner(c,'account_manager'), amRole=c.assigned.account_manager?'account_manager':'media_buyer';
+    const created=(c.createdAt||'').slice(0,10), since = created>RHYTHM_POLICY_SINCE ? created : RHYTHM_POLICY_SINCE;
+    const S=rhythmStatus(c);
+    // 1) friendly reminders
+    if(isWorkDay(t) && h>=10 && S.daily.s!=='done') notifyOnce(c.id, ['media_buyer'], `☕ تذكير ودّي (${t}): فحص حملات ${c.company} ينتظرك — 5 دقائق تكفي: الصرف ماشي؟ في إعلان مرفوض؟ تكلفة النتيجة؟ الدفع؟`);
+    if(S.pulse.s!=='done' && S.pulse.s!=='upcoming' && isWorkDay(t)) notifyOnce(c.id, [amRole], `💬 تذكير (أسبوع ${ws}): نبضة منتصف الأسبوع لـ ${c.company} — الرسالة جاهزة في تبويب الحملات، ضغطة وحدة وتوصل العميل واتساب.`);
+    if(dow===4 && S.update.s!=='done') notifyOnce(c.id, [amRole], `📨 تذكير (أسبوع ${ws}): اليوم موعد التحديث الأسبوعي لـ ${c.company} — المسودة مبنية من فحوصك، راجعها وأرسلها قبل 5:00.`);
+    if(['due','late'].includes(S.creative.s) && isWorkDay(t)) notifyOnce(c.id, ['media_buyer'], `🎨 تذكير (أسبوع ${ws}): ${c.company} يحتاج إعلان جديد (Creative) هذا الأسبوع — الإعلان القديم يتعب مع الوقت.`);
+    if(Number(t.slice(8,10))>=3 && ['due','late'].includes(S.report.s)) notifyOnce(c.id, ['media_buyer'], `📊 تذكير (${curMonth()}): التقرير الشهري لـ ${c.company} موعده يوم 5 — ${S.report.t}.`);
+    // 2) missed daily checks
+    const asc = workDaysBack(12).filter(d=>d<t && d>=since).reverse();
+    let run=0, runStart=null; const byWeek={};
+    asc.forEach(d=>{
+      if(dailyDone(c,d)){ run=0; runStart=null; return; }
+      if(!A.flags['missDaily_'+d]){ A.flags['missDaily_'+d]=true; dirty=true; }
+      const w=weekStart(d); byWeek[w]=(byWeek[w]||0)+1;
+      run++; if(run===1) runStart=d;
+      if(run===2 && !A.flags['esc2_'+runStart]){ A.flags['esc2_'+runStart]=true; dirty=true;
+        pushNotification(c.id, ['marketing_manager'], `🤝 فحص حملات ${c.company} فات يومين ورا بعض (${runStart} و ${d}) — كلّم ${memberName(mb)} وشوف إذا يحتاج مساعدة أو تخفيف ضغط.`); }
     });
-    const lastWs=dayShift(weekStart(),-7), k2='missUpdate_'+lastWs;
-    if(!A.flags[k2] && (c.createdAt||'').slice(0,10)<=lastWs && !A.log.some(x=>x.type==='update' && x.date>=lastWs && x.date<weekStart())){
-      A.flags[k2]=true; dirty=true;
-      if(am) logKpi(am, c.id, 'lateDelivery', KPI_RULES.lateDelivery, `لم يُرسل التحديث الأسبوعي لـ ${c.company} (أسبوع ${lastWs})`);
-      pushNotification(c.id, ['marketing_manager'], `لم يُرسل التحديث الأسبوعي لعميل ${c.company} الأسبوع الماضي.`);
+    Object.entries(byWeek).forEach(([w,n])=>{ if(n>=3 && !A.flags['kpiWeek_'+w]){ A.flags['kpiWeek_'+w]=true; dirty=true;
+      if(mb) logKpi(mb, c.id, 'lateDelivery', KPI_RULES.lateDelivery, `تكرر فوات الفحص اليومي لحملات ${c.company} (${n} مرات في أسبوع ${w})`); } });
+    // 3) weekly client update
+    const lastWs=dayShift(ws,-7), prevWs=dayShift(lastWs,-7);
+    const missedWeek = w => (created||'')<=w && !A.log.some(x=>x.type==='update' && x.date>=w && x.date<dayShift(w,7));
+    if(lastWs>=weekStart(RHYTHM_POLICY_SINCE) && !A.flags['missUpdate_'+lastWs] && missedWeek(lastWs)){
+      A.flags['missUpdate_'+lastWs]=true; dirty=true;
+      pushNotification(c.id, ['marketing_manager'], `📨 ${c.company} ما وصله التحديث الأسبوعي الأسبوع الماضي — ذكّر ${memberName(am)} أو ساعده في الرسالة.`);
+      if(am && missedWeek(prevWs) && prevWs>=weekStart(RHYTHM_POLICY_SINCE)) logKpi(am, c.id, 'lateDelivery', KPI_RULES.lateDelivery, `التحديث الأسبوعي لـ ${c.company} فات أسبوعين متتاليين`);
     }
   });
   if(dirty) saveClients();
+}
+function waLink(c, text){ const ph=String((c&&c.phone)||'').replace(/[^0-9]/g,''); return 'https://wa.me/'+ph+'?text='+encodeURIComponent(text); }
+function openWhatsApp(c, text){ try{ window.open(waLink(c,text), '_blank', 'noopener'); }catch(e){} }
+function pulseDraft(c){
+  const d=AD(c).log.find(x=>x.type==='daily'), st=d?d.status:'ok';
+  const line = st==='ok' ? 'كل شي ماشي حسب الخطة، والإعلانات شغالة بشكل طبيعي' : (st==='action' ? 'سوّينا تعديل بسيط على الحملات عشان نحسّن النتائج' : 'في نقطة نشتغل عليها الحين وبنرجع لكم فيها اليوم');
+  return `مرحباً ${c.name||''} 👋\nشيّكنا على حملاتكم ✅ ${line}.\nالتحديث المفصّل بالأرقام يوصلكم يوم الخميس إن شاء الله.\nفريق Gorillas Agency`;
+}
+function sendPulse(clientId){
+  const c=STATE.clients.find(x=>x.id===clientId); if(!c) return;
+  const text=((document.getElementById('pl-text-'+clientId)||{}).value||'').trim();
+  if(text.length<20){ alert('الرسالة قصيرة جداً — جملتين تكفي: وش شيّكتوا، ومتى التحديث القادم.'); return; }
+  AD(c).log.unshift({id:uid('ad'), type:'pulse', date:today(), at:nowIso(), by:STATE.currentMember?STATE.currentMember.name:'—', text});
+  pushNotification(clientId, ['client'], 'رسالة متابعة من فريق حملاتكم: '+text.split('\n').slice(1,2).join(' '));
+  logAudit(clientId,'نبضة منتصف الأسبوع للعميل', text.slice(0,80));
+  openWhatsApp(c, text);
+  saveClients(); render();
 }
 /* ---------- UI pieces ---------- */
 const RS_BADGE={done:'client-visible', due:'internal', upcoming:'', late:'risk', off:''};
@@ -6556,15 +6782,20 @@ function renderAdsRhythmTab(c){
   const S=rhythmStatus(c), comp=rhythmCompliance(c,10), A=AD(c), ws=weekStart();
   const canMB=['ceo','marketing_manager','media_buyer'].includes(myRole()), canAM=['ceo','marketing_manager','account_manager','media_buyer'].includes(myRole());
   const up=A.log.find(x=>x.type==='update' && x.date>=ws);
-  return `<div class="notice-box">📣 <b>${SERVICES[c.service]||'إدارة حملات'}</b> — إيقاع متابعة ثابت: فحص يومي، تحسين أسبوعي، تحديث أسبوعي للعميل، إعلان جديد كل أسبوعين، تقرير شهري. كل بند له مسؤول وموعد، والفائت يُسجَّل على KPI المسؤول ويصل للمدير، والعميل يرى سجل العمل في بوابته.</div>
+  const pl=A.log.find(x=>x.type==='pulse' && x.date>=ws);
+  return `<div class="notice-box">📣 <b>${SERVICES[c.service]||'إدارة حملات'}</b> — إيقاع متابعة ثابت: فحص يومي، نبضة للعميل الاثنين، تحسين أسبوعي، تحديث مفصّل الخميس، إعلان جديد كل أسبوعين، تقرير شهري.<br/><span class="hint" style="margin:0;">🤝 الهدف مساعدتك: يوصلك تذكير ودّي قبل كل موعد. المدير يتنبّه بس إذا فات الفحص يومين ورا بعض، وما ينحسب شي على KPI إلا إذا تكرر 3 مرات بالأسبوع.</span></div>
   ${bizTable(['البند','المسؤول','الموعد','الحالة'], RHYTHM.map(r=>`<tr class="${S[r.key].s==='late'?'var-unfav':''}"><td><b>${r.label}</b></td><td>${esc(memberName(rhythmOwner(c,r.owner)))}</td><td>${r.due}</td><td><span class="badge ${RS_BADGE[S[r.key].s]}">${esc(S[r.key].t)}</span></td></tr>`))}
-  <div class="card"><h3>📅 الالتزام بالفحص اليومي — آخر 10 أيام عمل: ${comp.rate}%</h3><div style="display:flex; gap:4px; flex-wrap:wrap;">${comp.dots.map(x=>`<span title="${x.d}" style="width:26px; height:26px; border-radius:6px; display:inline-flex; align-items:center; justify-content:center; font-size:11px; background:${x.ok?'#dff5ea':(x.today?'#fff6dc':'#fde4e4')}; color:${x.ok?'var(--success-ink)':(x.today?'var(--warn-ink)':'var(--danger-ink)')};">${x.d.slice(8)}</span>`).join('')}</div></div>
+  <div class="card"><h3>📅 الالتزام بالفحص اليومي — آخر 10 أيام عمل: ${comp.rate}%</h3><div style="display:flex; gap:4px; flex-wrap:wrap;">${comp.dots.map(x=>`<span title="${x.d}" style="width:26px; height:26px; border-radius:6px; display:inline-flex; align-items:center; justify-content:center; font-size:11px; background:${x.ok?'#dff5ea':(x.pre?'#eef0f3':(x.today?'#fff6dc':'#fde4e4'))}; color:${x.ok?'var(--success-ink)':(x.pre?'var(--text-mute)':(x.today?'var(--warn-ink)':'var(--danger-ink)'))};">${x.d.slice(8)}</span>`).join('')}</div></div>
   ${canMB?`<div class="card"><h3>✔ الفحص اليومي — ${today()}</h3><p class="hint" style="margin-top:0;">افحص: الصرف ماشي؟ إعلانات مرفوضة؟ تكلفة النتيجة مقابل الهدف (${G(c).targetCpr??'غير محدد'})؟ مشكلة دفع؟</p>${dailyForm(c)}</div>`:''}
   ${canMB&&S.optimize.s!=='done'?`<div class="card"><h3>🧪 التحسين الأسبوعي</h3><p class="hint" style="margin-top:0;">سجّل تغييراً من «الفحص والنتائج ← سجل التغييرات»، أو وثّق قرار عدم التغيير بسببه:</p><div class="field"><input id="nc-note-${c.id}" placeholder="سبب عدم التغيير هذا الأسبوع"/></div><button class="btn btn-sm btn-ghost" onclick="saveNoChangeDecision('${c.id}')">تسجيل قرار: لا تغيير</button> <button class="btn btn-sm" onclick="setClientTab('growth'); setSubTab('growth_${c.id}','changes');">+ تسجيل تغيير</button></div>`:''}
+  ${canAM?`<div class="card"><h3>💬 نبضة منتصف الأسبوع ${pl?'<span class="badge client-visible">أُرسلت '+pl.date+'</span>':''}</h3>
+    <p class="hint" style="margin-top:0;">رسالة قصيرة توصل العميل الاثنين: نطمّنه إننا شيّكنا حملاته، ونذكّره بموعد التحديث المفصّل.</p>
+    <textarea id="pl-text-${c.id}" rows="4" style="width:100%; box-sizing:border-box; padding:10px; border:1.5px solid var(--line); border-radius:10px; font-family:inherit; font-size:13.5px; line-height:1.8;">${esc(pl?pl.text:pulseDraft(c))}</textarea>
+    <button class="btn btn-sm" style="margin-top:6px;" onclick="sendPulse('${c.id}')">💬 إرسال على الواتساب + تسجيلها</button></div>`:''}
   ${canAM?`<div class="card"><h3>📨 التحديث الأسبوعي للعميل ${up?'<span class="badge client-visible">أُرسل '+up.date+'</span>':''}</h3>
     <textarea id="wu-text-${c.id}" rows="7" style="width:100%; box-sizing:border-box; padding:10px; border:1.5px solid var(--line); border-radius:10px; font-family:inherit; font-size:13.5px; line-height:1.8;">${esc(up?up.text:weeklyUpdateDraft(c))}</textarea>
-    <div></div><button class="btn btn-sm" style="margin-top:6px;" onclick="sendWeeklyUpdate('${c.id}')">${up?'تحديث النسخة المرسلة':'📨 نشر في بوابة العميل + نسخ لواتساب'}</button>
-    <p class="hint">يُنشر في بوابة العميل ويُنسخ نصه لترسله واتساب. المسودة تُبنى تلقائياً من الفحوص والتغييرات المسجّلة.</p></div>`:''}
+    <div></div><button class="btn btn-sm" style="margin-top:6px;" onclick="sendWeeklyUpdate('${c.id}')">${up?'تحديث النسخة المرسلة':'📨 نشر في البوابة + إرسال على الواتساب'}</button>
+    <p class="hint">يُنشر في بوابة العميل ويفتح الواتساب برقم العميل والرسالة جاهزة${c.phone?'':' (رقم العميل غير مسجّل — سجّله من «العقد والخدمات»)'}. المسودة تُبنى تلقائياً من الفحوص والتغييرات المسجّلة.</p></div>`:''}
   <div class="card"><h3>🗂️ سجل العمل</h3>${renderAdsTimeline(c, false, 25)}</div>`;
 }
 function renderAdsTimeline(c, forClient, limit){
@@ -6575,6 +6806,7 @@ function renderAdsTimeline(c, forClient, limit){
     if(it.kind==='daily'){ icon=x.status==='ok'?'✅':(x.status==='action'?'⚙️':'⛔');
       txt = forClient ? (x.clientNote || (x.status==='ok'?'راجعنا حملاتكم — كل شيء يعمل كما خُطط':(x.status==='action'?'راجعنا حملاتكم وأجرينا تعديلاً لتحسين النتائج':'رصدنا مشكلة ونعمل على حلها الآن'))) : `${DAILY_STATES[x.status]}${x.note?' — '+esc(x.note):''}${x.metrics&&x.metrics.spend!=null?` · إنفاق ${x.metrics.spend}${x.metrics.results!=null?' / نتائج '+x.metrics.results:''}`:''} · ${esc(x.by)}`; }
     else if(it.kind==='change'){ icon='🧪'; txt = forClient ? `${x.type}${x.campaign&&x.campaign!=='(الحساب كامل)'?' على حملة «'+esc(x.campaign)+'»':''}` : `${esc(x.type)} — ${esc(x.campaign)} (${esc(x.from||'—')} → ${esc(x.to||'—')}) · ${esc(x.reason)} · ${esc(x.by)}`; }
+    else if(it.kind==='pulse'){ icon='💬'; txt = forClient ? `<div style="white-space:pre-wrap;">${esc(x.text)}</div>` : `نبضة منتصف الأسبوع أُرسلت · ${esc(x.by)}`; }
     else if(it.kind==='update'){ icon='📨'; txt = forClient ? `<div style="white-space:pre-wrap;">${esc(x.text)}</div>` : `تحديث أسبوعي أُرسل · ${esc(x.by)}`; }
     else if(it.kind==='opt_none'){ if(forClient) return ''; icon='🧭'; txt=`قرار: لا تغيير هذا الأسبوع — ${esc(x.note)} · ${esc(x.by)}`; }
     return `<div style="display:flex; gap:10px; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px;"><span style="font-size:16px;">${icon}</span><div style="flex:1;">${txt}<div class="hint" style="margin:2px 0 0;">${fmt(it.date)}</div></div></div>`;
@@ -6583,22 +6815,34 @@ function renderAdsTimeline(c, forClient, limit){
 function renderPortalAdsActivity(c){
   const la=lastActivity(c), comp=rhythmCompliance(c,10), up=AD(c).log.find(x=>x.type==='update');
   const ws=weekStart(), daysThisWeek=AD(c).log.filter(x=>x.type==='daily' && x.date>=ws).length, ch=weekChanges(c,ws).length;
+  const S=rhythmStatus(c), plW=AD(c).log.find(x=>x.type==='pulse' && x.date>=ws), upW=AD(c).log.find(x=>x.type==='update' && x.date>=ws);
+  const owner=c.assigned.media_buyer||c.assigned.account_manager, sup=c.assigned.marketing_manager;
   return `<div class="card" style="border:1.5px solid var(--accent);"><h3>📣 فريقنا على حملاتكم</h3>
+    <p style="margin:0 0 10px; font-size:13.5px;">مسؤول حملاتكم: <b>${owner?esc(memberName(owner)):'فريق الحملات'}</b>${sup?` · بإشراف <b>${esc(memberName(sup))}</b> (مدير التسويق)`:' · بإشراف مدير التسويق'}</p>
+    <div class="plan-list">
+      <div><span>🔎 فحص يومي للحملات</span><b>${S.daily.s==='done'?'✅ تم اليوم':(S.daily.s==='off'?'عطلة':(S.daily.s==='late'?'اليوم':'اليوم قبل 12 الظهر'))}</b></div>
+      <div><span>💬 رسالة متابعة منتصف الأسبوع</span><b>${plW?'✅ أُرسلت '+plW.date:'الاثنين'}</b></div>
+      <div><span>📨 التحديث المفصّل بالأرقام</span><b>${upW?'✅ أُرسل '+upW.date:'الخميس'}</b></div>
+      <div><span>📊 التقرير الشهري</span><b>أول كل شهر</b></div>
+    </div>
     <div class="grid-stats">${bizStat(la?(hoursSince(la)<1?'أقل من ساعة':fmtHours(hoursSince(la))):'—','آخر متابعة (منذ)')}${bizStat(daysThisWeek,'أيام مراجعة هذا الأسبوع')}${bizStat(ch,'تحسينات هذا الأسبوع')}${bizStat(comp.rate+'%','انتظام المتابعة اليومية')}</div>
     ${up?`<div class="ready-box" style="white-space:pre-wrap; margin-top:6px;"><b>آخر تحديث أسبوعي (${up.date}):</b>\n${esc(up.text)}</div>`:''}
-    <p class="hint">نراجع حملاتكم كل يوم عمل، ونرسل لكم تحديثاً كل خميس، وتقريراً شهرياً بعد اعتماده.</p></div>
+    <p class="hint">نراجع حملاتكم كل يوم عمل، ونطمنكم برسالة قصيرة كل اثنين، ونرسل لكم تحديثاً مفصّلاً كل خميس، وتقريراً شهرياً بعد اعتماده.</p></div>
+  ${renderPortalExtras(c)}
   <div class="card"><h3>🗂️ سجل العمل على حملاتكم</h3>${renderAdsTimeline(c, true, 20)}</div>`;
 }
 function renderMyAdsToday(){
   const r=myRole(); if(!['media_buyer','account_manager'].includes(r)) return '';
   const cl=visibleClients().filter(adsRhythmOn); if(!cl.length) return '';
   const rows=cl.map(c=>({c, S:rhythmStatus(c)}));
-  const pending=rows.reduce((a,x)=>a+RHYTHM.filter(k=>(k.owner===r) && ['due','late'].includes(x.S[k.key].s)).length,0);
+  const pending=rows.reduce((a,x)=>a+RHYTHM.filter(k=>(rhythmOwnerRole(x.c,k)===r) && ['due','late'].includes(x.S[k.key].s)).length,0);
   return `<div class="section-title">📣 متابعة الحملات اليوم <span class="count">${pending}</span></div>
-  ${rows.map(({c,S})=>{ const myItems=RHYTHM.filter(k=>k.owner===r); const open=myItems.filter(k=>['due','late'].includes(S[k.key].s));
+  <div class="notice-box" style="margin-bottom:10px;">☕ ابدأ يومك بالفحص اليومي (5 دقائق لكل عميل): الصرف ماشي؟ في إعلان مرفوض؟ تكلفة النتيجة مقابل الهدف؟ مشكلة دفع؟ — وإذا واجهتك مشكلة اختر «مشكلة تحتاج قرار» ومدير التسويق يوصله التنبيه ويساعدك.</div>
+  ${rows.map(({c,S})=>{ const myItems=RHYTHM.filter(k=>rhythmOwnerRole(c,k)===r); const open=myItems.filter(k=>['due','late'].includes(S[k.key].s));
     return `<div class="card" style="${open.some(k=>S[k.key].s==='late')?'border-right:4px solid var(--danger);':''}"><div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px;"><b>${esc(c.company)}</b><button class="btn btn-sm btn-ghost" onclick="setAdminTab('clients'); openClient('${c.id}'); setClientTab('ads');">فتح المتابعة</button></div>
     ${rhythmStrip(c)}
-    ${open.length?open.map(k=>`<div class="hint" style="margin:2px 0;">${S[k.key].s==='late'?'⛔':'⏳'} ${k.label}: ${esc(S[k.key].t)}</div>`).join(''):'<div class="hint">✅ كل بنودك لهذا العميل منجزة</div>'}
+    ${open.length?open.map(k=>`<div class="hint" style="margin:2px 0;">${S[k.key].s==='late'?'🔸':'⏳'} ${k.label}: ${esc(S[k.key].t)}</div>`).join(''):'<div class="hint">✅ كل بنودك لهذا العميل منجزة — شغل ممتاز</div>'}
+    ${open.some(k=>k.key==='pulse'||k.key==='update')?`<button class="btn btn-sm btn-ghost" style="margin-top:4px;" onclick="setAdminTab('clients'); openClient('${c.id}'); setClientTab('ads');">💬 رسائل العميل جاهزة — افتحها</button>`:''}
     ${r==='media_buyer' && S.daily.s!=='done' && S.daily.s!=='off'?`<details ${S.daily.s==='late'?'open':''}><summary class="hint">✔ الفحص اليومي الآن</summary>${dailyForm(c)}</details>`:''}</div>`; }).join('')}`;
 }
 function renderAdsBoard(){
@@ -6608,11 +6852,11 @@ function renderAdsBoard(){
   const rows=cl.map(c=>({c, S:rhythmStatus(c), comp:rhythmCompliance(c,10), A:clientAudit(c), la:lastActivity(c)}));
   const byMb={}; rows.forEach(r=>{ const id=r.c.assigned.media_buyer||'—'; (byMb[id]=byMb[id]||[]).push(r.comp.rate); });
   const lateN=rows.reduce((a,r)=>a+RHYTHM.filter(k=>r.S[k.key].s==='late').length,0);
-  return `<div class="notice-box">لوحة متابعة كل عملاء إدارة الحملات: هل فُحصت اليوم؟ هل حصل تحسين هذا الأسبوع؟ هل استلم العميل تحديثه؟ متى آخر إعلان جديد؟ — الأحمر يعني بنداً فات موعده وسُجّل على KPI المسؤول.</div>
+  return `<div class="notice-box">لوحة متابعة كل عملاء إدارة الحملات: هل فُحصت اليوم؟ وصلت العميل نبضة الأسبوع وتحديثه؟ متى آخر إعلان جديد؟ — الأحمر يعني بنداً فات موعده. المسؤول يوصله تذكير ودّي أولاً، ويصلك تنبيه إذا فات الفحص يومين متتاليين، ولا يُخصم من KPI إلا إذا تكرر 3 مرات بالأسبوع.</div>
   <div class="grid-stats">${bizStat(rows.filter(r=>r.S.daily.s==='done').length+'/'+rows.length,'فُحصت اليوم', rows.every(r=>r.S.daily.s==='done'||r.S.daily.s==='off')?'ok':'risk')}${bizStat(lateN,'بنود متأخرة',lateN?'risk':'ok')}${bizStat(rows.filter(r=>r.S.update.s==='done').length+'/'+rows.length,'استلموا تحديث الأسبوع')}${Object.entries(byMb).map(([id,rs])=>bizStat(Math.round(rs.reduce((a,b)=>a+b,0)/rs.length)+'%','انتظام '+(id==='—'?'بدون Media Buyer':memberName(id)))).join('')}</div>
-  ${bizTable(['العميل','Media Buyer','فحص اليوم','آخر 10 أيام','تحسين الأسبوع','تحديث العميل','إعلان جديد','تقرير الشهر','تكلفة النتيجة','آخر نشاط',''], rows.map(r=>{ const cpr=r.A.areas.find(a=>a.key==='cpr');
+  ${bizTable(['العميل','Media Buyer','فحص اليوم','آخر 10 أيام','نبضة العميل','تحسين الأسبوع','تحديث العميل','إعلان جديد','تقرير الشهر','تكلفة النتيجة','آخر نشاط',''], rows.map(r=>{ const cpr=r.A.areas.find(a=>a.key==='cpr');
     const cell=k=>`<span class="badge ${RS_BADGE[r.S[k].s]}" title="${esc(r.S[k].t)}">${r.S[k].s==='done'?'✅':(r.S[k].s==='late'?'⛔':(r.S[k].s==='off'?'—':'⏳'))}</span>`;
-    return `<tr class="${RHYTHM.some(k=>r.S[k.key].s==='late')?'var-unfav':''}"><td><b>${esc(r.c.company)}</b><br/><span class="hint">${SERVICES[r.c.service]||''}</span></td><td>${esc(memberName(r.c.assigned.media_buyer))}</td><td>${cell('daily')}</td><td>${r.comp.rate}%</td><td>${cell('optimize')}</td><td>${cell('update')}</td><td>${cell('creative')}</td><td>${cell('report')}</td><td><span class="badge ${AUDIT_STATUS[cpr.status].cls}">${AUDIT_STATUS[cpr.status].i}</span></td><td style="font-size:12px;">${r.la?'قبل '+fmtHours(hoursSince(r.la)):'—'}</td><td><button class="btn btn-sm btn-ghost" onclick="setAdminTab('clients'); openClient('${r.c.id}'); setClientTab('ads');">فتح</button></td></tr>`; }))}`;
+    return `<tr class="${RHYTHM.some(k=>r.S[k.key].s==='late')?'var-unfav':''}"><td><b>${esc(r.c.company)}</b><br/><span class="hint">${SERVICES[r.c.service]||''}</span></td><td>${esc(memberName(r.c.assigned.media_buyer))}</td><td>${cell('daily')}</td><td>${r.comp.rate}%</td><td>${cell('pulse')}</td><td>${cell('optimize')}</td><td>${cell('update')}</td><td>${cell('creative')}</td><td>${cell('report')}</td><td><span class="badge ${AUDIT_STATUS[cpr.status].cls}">${AUDIT_STATUS[cpr.status].i}</span></td><td style="font-size:12px;">${r.la?'قبل '+fmtHours(hoursSince(r.la)):'—'}</td><td><button class="btn btn-sm btn-ghost" onclick="setAdminTab('clients'); openClient('${r.c.id}'); setClientTab('ads');">فتح</button></td></tr>`; }))}`;
 }
 
 /* =====================================================================
@@ -6797,7 +7041,7 @@ function renderClientPortal(){
   } else if(STATE.clientPortalTab==='dashboard'){
     const dates = clientExpectedDates(c);
     const ratingStage = c.pendingRating ? WORKFLOW_STAGES.find(s=>s.key===c.pendingRating) : null;
-    body = `${adsRhythmOn(c)?renderPortalAdsActivity(c):''}
+    body = `${adsRhythmOn(c)?renderPortalAdsActivity(c):renderPortalExtras(c)}
     ${ratingStage?`<div class="card" style="border:1.5px solid var(--accent);"><h3>كيف كانت تجربتكم؟ ⭐</h3>
       <p style="font-size:13.5px;">قيّموا "${ratingStage.label}" — يساعدنا نتحسن باستمرار:</p>
       <div style="display:flex; gap:6px;">${[1,2,3,4,5].map(s=>`<button class="btn btn-sm btn-ghost" style="font-size:18px;" onclick="submitStageRating(${s})">${'⭐'.repeat(s)}</button>`).join('')}</div>
@@ -6885,6 +7129,7 @@ function renderClientPortal(){
     const ads = myInv.filter(i=>i.type==='ads');
     body = `
     <div class="card"><h3>الفاتورة الحالية — رسوم الوكالة</h3>${curBlock}</div>
+    ${renderPortalExtras(c)}
     ${ads.length?`<div class="card"><h3>ميزانية الإعلانات (منفصلة عن رسوم الوكالة)</h3>${ads.map(i=>`<div style="display:flex; justify-content:space-between; padding:8px 0; border-bottom:1px solid var(--line); font-size:13.5px;"><span>${i.month}</span><span><b>${i.baseAmount} ${BILLING.currency}</b> <span class="badge ${i.status==='مدفوعة'?'client-visible':'internal'}">${i.status}</span></span></div>`).join('')}<p class="hint">ميزانية الإعلانات تُصرف بالكامل على المنصات الإعلانية ولا تشملها خصومات التجديد.</p></div>`:''}
     ${c.services&&c.services.length?`<div class="card"><h3>خدماتكم الشهرية</h3><div class="svc-list">${c.services.map(x=>`<span class="svc-chip">✔ ${esc(x.t)}${x.d?' — '+esc(x.d):''}</span>`).join('')}</div></div>`:''}
     <div class="card"><h3>باقتكم: ${pkg.label}${c.contract?'':' — '+pkgPriceLabel(c.package)+'/شهر'}</h3>
@@ -6895,7 +7140,7 @@ function renderClientPortal(){
         <div class="bd-box"><div class="bd-label">جولات التعديل</div><div>${pkg.revisionLimit} جولات</div></div>
       </div>
     </div>
-    <div class="card"><h3>سجل الفواتير</h3>${myInv.length===0?`<div class="empty">لا يوجد سجل بعد</div>`:myInv.map(i=>{const a=invoiceAmounts(i);return `<div style="display:flex; justify-content:space-between; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px;"><span>${i.month} — ${i.type==='ads'?'ميزانية إعلانات':'رسوم الوكالة'}</span><span><b>${a.total} ${BILLING.currency}</b> <span class="badge ${i.status==='مدفوعة'?'client-visible':(i.status==='متأخرة'?'risk':'internal')}">${i.status}</span>${i.receiptLink?` · <a href="${esc(i.receiptLink)}" target="_blank" rel="noopener">الإيصال ↗</a>`:''}</span></div>`;}).join('')}
+    <div class="card"><h3>سجل الفواتير</h3>${myInv.length===0?`<div class="empty">لا يوجد سجل بعد</div>`:myInv.map(i=>{const a=invoiceAmounts(i);return `<div style="display:flex; justify-content:space-between; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px;"><span>${i.month} — ${i.type==='ads'?'ميزانية إعلانات':(i.type==='extra'?esc(i.priceLabel||'خدمة إضافية'):'رسوم الوكالة')}</span><span><b>${a.total} ${BILLING.currency}</b> <span class="badge ${i.status==='مدفوعة'?'client-visible':(i.status==='متأخرة'?'risk':'internal')}">${i.status}</span>${i.receiptLink?` · <a href="${esc(i.receiptLink)}" target="_blank" rel="noopener">الإيصال ↗</a>`:''}</span></div>`;}).join('')}
       <p class="hint">تحميل الفواتير PDF متاح في النسخة الإنتاجية بعد ربط مولّد المستندات.</p></div>`;
   } else {
     const myComplaints = STATE.complaints.filter(cx=>cx.clientId===c.id);
@@ -6958,7 +7203,7 @@ function render(){
 
 
 /* === expose handlers globally (preview sandboxes may wrap this script in a scope) === */
-try{ Object.assign(window, {appStore, makeAppStore, PACKAGE_KEYS, pkgPriceLabel, invDueText, bundleOf, bundleNote, notifyOnce, buildClient, addClientQuick, serviceTypeOf, activeOffers, offerTotals, clientMonthlyPrice, clientMonthlyValue, offerUntilText, createOfferBundle, ncDraft, ncSet, ncPackage, ncAutoTeam, ncService, ncServiceDetail, ncTeam, ncLead, ncReset, ncPricing, ncSummaryHTML, ncRefreshSummary, renderNewClientForm, renderContractCard, toggleClientSvc, setClientSvcDetail, setClientField, setSalesOwner, setContractRenew, setContractPrice, setOfferExtra, renderOffersAdmin, setOffer, renderCommissions, renderSourcesCard, fold, svgIcon, navModel, navLabel, toggleNav, initials, showToast, tidyChrome, multLegend, addBooking, addClient, addClientFile, addComment, addComplaint, addContentIdea, addFeedback, addFile, addFolder, addLead, addMember, addMetric, addNote, addPost, addTask, addTemplate, aiNextStep, analyzeCampaignRows, applyCeoDiscount, approveFile, approveReport, assignMember, autoDetectMapping, autoGenerateInvoices, barChartSVG, bookingDetailHTML, buildRecommendations, buildSystemPrompt, calShift, cancelInvoice, capacityBucket, changeAccountManager, changeFeedbackCategory, checklistComplete, clamp100, clientAvgNps, clientAvgStars, clientExpectedDates, clientFolders, clientPaymentState, clientTimeCost, clientTotalMinutes, closeClientPanel, completeBookingGate, completeClientApproval, completeFileGate, completeManagerApproval, completeManualGate, completeStage, computeHealth, confirmShootAppointment, confirmShootDone, convertCommentToTask, copyTemplate, currentKpiMonth, currentStage, cyclePostStatus, daysSince, daysSinceDue, decideDiscountRequest, deptLabel, discountTier, esc, feedbackCatLabel, first48Complete, fmtHours, fmtMinutes, folderPath, genCode, getMyPrefs, getStageSla, getSubTab, goLoginTab, handleCampaignUpload, healthBucket, healthScore, hoursSince, invoiceAmounts, isClientDelayReason, kpiBand, leaderboard, linkFileToStage, loadAll, logAudit, logKpi, logout, managerRevisionAction, markInvoicePaid, markNotifRead, memberClients, memberKpiBreakdown, memberKpiScore, memberName, memberProfitability, memberRevisionBreakdown, memberTotalMinutes, mergeDuplicateMembers, missingRequirements, monthStart, moveFile, normHeader, notifyClientOfDelay, nowIso, npsBand, numify, openClient, overdueHours, pauseTaskTimer, pauseTimeline, pipelineHTML, pkgPrice, printCampaignReport, promiseSheetEmpty, pushNotification, remapCampaignField, removeBooking, removeCampaignReport, removeClient, removeClientFile, removeComplaint, removeContentIdea, removeFeedback, removeFile, removeFolder, removeLead, removeMember, removeMetric, removePost, removeTask, removeTemplate, renameFile, renameFolder, render, renderAdmin, renderAdminSidebar, renderAlerts, renderApprovals, renderAuditTrail, renderBookingTab, renderBookings, renderCashFlow, renderChatTab, renderClientDetailPanel, renderClientPortal, renderClients, renderCommandCenter, renderCommentsTab, renderComplaints, renderContentBank, renderEscalations, renderFilesTab, renderFinance, renderFolderTree, renderHealthTab, renderKpi, renderLibrary, renderLogin, renderMetricsTab, renderNotifications, renderOnboardingTab, renderOpsReport, renderOverview, renderPackagesRef, renderPostsTab, renderProfitability, renderQuality, renderReportsHub, renderSOP, renderSales, renderSettings, renderTasksTab, renderTeam, renderTeamProfitability, renderTemplates, renderWorkflowTab, renderWorkload, requestClientRevision, requestReportRevision, resolveEscalation, resumeTimeline, revisionCauseLabel, roleLabelOrClient, runEscalationChecks, runPaymentChecks, salesDiscountBlock, saveAudit, saveBookings, saveCampaignNotes, saveCampaignReports, saveChats, saveClients, saveComments, saveCompensation, saveComplaints, saveContentBank, saveContentPlan, saveDelayNote, saveDiscounts, saveEscalations, saveFeedbackFields, saveFiles, saveHealthNote, saveInvoices, saveKpi, saveLeads, saveMetrics, saveNotifPrefs, saveNotifications, saveOnboarding, savePosts, savePromiseSheet, saveShootNote, saveTeam, saveTemplates, seedBookings, seedClients, seedLeads, seedTeam, selectBooking, sendChatMessage, setActiveCommentStage, setAdminTab, setBackup, setBkFilter, setBookingStatus, setClientAdBudget, setClientDeptTab, setClientExtraCosts, setClientPackage, setClientRevenue, setClientTab, setEscalationStatus, setFileVersion, setInvoiceAmount, setInvoiceLateReason, setInvoiceReceipt, setLeadStage, setMemberField, setMemberLoad, setMemberRate, setPhotographerLimit, setPortalTab, setSubTab, setTaskStatus, showPauseBox, skipStageRating, stageBaseline, stageColorAt, startNewMonthCycle, startTaskTimer, statusLabel, subTabsBar, submitClientComplaint, submitDiscountRequest, submitNps, submitStageRating, suggestFileName, suggestedCompensation, taskTotalMinutes, today, toggleChecklistItem, toggleClientAi, toggleFirst48, toggleFolder, togglePaymentHold, togglePrefChannel, togglePrefType, toggleRenewalDiscount, toggleVip, tryAdminLogin, tryClientLogin, onLoginRoleChange, can, myRole, myDept, isExec, visibleClients, myOpenStages, myTasks, myBookings, myWorkStats, quickActionsFor, renderMyWork, renderMyWorkRouter, renderPhotographerWS, renderDesignerWS, renderVideoEditorWS, renderMediaBuyerWS, renderCeoDashboard, renderTeamProfitabilityGuarded, saveShootBrief, shootBriefEmpty, uid, updateCampaignRec, updateCompensation, updateComplaint, updateTemplate, useSuggestion, validFileName, stageDone, canActOnStage, lockedGateHTML, addSchedPost, removeSchedPost, requestPause, decidePause, a11yLabelPass, fin, saveBiz, curMonth, monthAdd, monthsBack, quarterOf, quarterMonths, kd, pct, doneAt, pkgPieces, pkgReels, isFreelancer, memberSalary, memberMonthHours, memberHourCost, activeTeam, freelancerLines, expensesFor, clientRevenue, clientLaborCost, clientEconomics, pnl, budgetFor, varianceRows, breakEven, packageEconomics, unitMetrics, cashForecast, closeChecklist, closeMonth, addExpense, decideExpense, stopExpense, markFreelancerPaid, setFin, subscriptionsDue, workingDays, leaveDaysInMonth, onLeave, memberAvailHours, memberDemandHours, memberUtil, deptUtil, recordCapacity, hiringSignals, capacityHeadroom, suggestAssignee, applySuggestedAssignment, bottleneckReport, renewalRadar, addAccessGrant, revokeAccessGrant, autoRisks, addRisk, updateRisk, leaveBalance, requestLeave, decideLeave, kpiQuarterAvg, bonusMultiplier, quarterFinance, bonusPlan, approveBonus, saveCheckin, saveReview, toggleOnboard, offboardMember, submitSurvey, enps, saveMemberFile, openJob, addCandidate, moveCandidate, weeklyKey, weeklyReportTick, bizStat, bizTable, utilBadge, bizLeaderBanner, renderPnlCenter, memberEconomics, renderPeopleEconomics, renderOpsCenter, weeklyReportData, renderWeeklyReport, printWeeklyReport, renderHrCenter, renderMyHrPanel, renderSalesCapacityBanner, G, canGrowth, latestReports, pctDelta, deltaTxt, isAwarenessName, primaryResults, nameTokens, accountNameCheck, accountOwner, addLinkedAccount, markAccountLinked, removeLinkedAccount, setGrowth, clientReadiness, clientAudit, auditTask, windowMetrics, dayShift, addCampaignChange, recordChangeAfter, changeVerdict, reverseChange, changeForm, changeRow, changeReview, renderChangeReview, saveOutcomes, reportData, plainCommentary, saveReportNotes, reportGateProblem, renderPlainReport, renderPortalResults, waitingOnUs, renderWaiting, renderGrowthTab, renderAuditBoard, bonusTier, memberActivity, kpiQuarterDetail, memberBonusTarget, memberBonus, renderMyBonusCard, renderBonusAdmin, adsRhythmOn, adsOnly, AD, isWorkDay, weekStart, nowHourKw, rhythmOwner, setClientService, workDaysBack, dailyDone, weekChanges, rhythmStatus, rhythmCompliance, lastActivity, saveDailyCheck, saveNoChangeDecision, weeklyUpdateDraft, sendWeeklyUpdate, adsRhythmTick, rhythmStrip, dailyForm, renderAdsRhythmTab, renderAdsTimeline, renderPortalAdsActivity, renderMyAdsToday, renderAdsBoard, salesTargetFor, leadFirstTouch, salesKpi, checkLeadFollowups, touchLead, renderSalesKpiCard, setSalesTarget}); }catch(e){ console.warn('export failed', e); }
+try{ Object.assign(window, {appStore, makeAppStore, isDigital, clientTeamDepts, digitalSupervisionRows, ncRoles, rhythmOwnerRole, waLink, openWhatsApp, pulseDraft, sendPulse, saveExtras, extraLate, extraClientDate, extraInvoice, canManageExtras, addExtra, syncExtraInvoices, activateExtra, confirmExtraPayment, markExtraDone, cancelExtra, extrasTick, extraRow, renderClientExtras, renderMyExtras, renderPortalExtras, renderFinanceExtras, PACKAGE_KEYS, pkgPriceLabel, invDueText, bundleOf, bundleNote, notifyOnce, buildClient, addClientQuick, serviceTypeOf, activeOffers, offerTotals, clientMonthlyPrice, clientMonthlyValue, offerUntilText, createOfferBundle, ncDraft, ncSet, ncPackage, ncAutoTeam, ncService, ncServiceDetail, ncTeam, ncLead, ncReset, ncPricing, ncSummaryHTML, ncRefreshSummary, renderNewClientForm, renderContractCard, toggleClientSvc, setClientSvcDetail, setClientField, setSalesOwner, setContractRenew, setContractPrice, setOfferExtra, renderOffersAdmin, setOffer, renderCommissions, renderSourcesCard, fold, svgIcon, navModel, navLabel, toggleNav, initials, showToast, tidyChrome, multLegend, addBooking, addClient, addClientFile, addComment, addComplaint, addContentIdea, addFeedback, addFile, addFolder, addLead, addMember, addMetric, addNote, addPost, addTask, addTemplate, aiNextStep, analyzeCampaignRows, applyCeoDiscount, approveFile, approveReport, assignMember, autoDetectMapping, autoGenerateInvoices, barChartSVG, bookingDetailHTML, buildRecommendations, buildSystemPrompt, calShift, cancelInvoice, capacityBucket, changeAccountManager, changeFeedbackCategory, checklistComplete, clamp100, clientAvgNps, clientAvgStars, clientExpectedDates, clientFolders, clientPaymentState, clientTimeCost, clientTotalMinutes, closeClientPanel, completeBookingGate, completeClientApproval, completeFileGate, completeManagerApproval, completeManualGate, completeStage, computeHealth, confirmShootAppointment, confirmShootDone, convertCommentToTask, copyTemplate, currentKpiMonth, currentStage, cyclePostStatus, daysSince, daysSinceDue, decideDiscountRequest, deptLabel, discountTier, esc, feedbackCatLabel, first48Complete, fmtHours, fmtMinutes, folderPath, genCode, getMyPrefs, getStageSla, getSubTab, goLoginTab, handleCampaignUpload, healthBucket, healthScore, hoursSince, invoiceAmounts, isClientDelayReason, kpiBand, leaderboard, linkFileToStage, loadAll, logAudit, logKpi, logout, managerRevisionAction, markInvoicePaid, markNotifRead, memberClients, memberKpiBreakdown, memberKpiScore, memberName, memberProfitability, memberRevisionBreakdown, memberTotalMinutes, mergeDuplicateMembers, missingRequirements, monthStart, moveFile, normHeader, notifyClientOfDelay, nowIso, npsBand, numify, openClient, overdueHours, pauseTaskTimer, pauseTimeline, pipelineHTML, pkgPrice, printCampaignReport, promiseSheetEmpty, pushNotification, remapCampaignField, removeBooking, removeCampaignReport, removeClient, removeClientFile, removeComplaint, removeContentIdea, removeFeedback, removeFile, removeFolder, removeLead, removeMember, removeMetric, removePost, removeTask, removeTemplate, renameFile, renameFolder, render, renderAdmin, renderAdminSidebar, renderAlerts, renderApprovals, renderAuditTrail, renderBookingTab, renderBookings, renderCashFlow, renderChatTab, renderClientDetailPanel, renderClientPortal, renderClients, renderCommandCenter, renderCommentsTab, renderComplaints, renderContentBank, renderEscalations, renderFilesTab, renderFinance, renderFolderTree, renderHealthTab, renderKpi, renderLibrary, renderLogin, renderMetricsTab, renderNotifications, renderOnboardingTab, renderOpsReport, renderOverview, renderPackagesRef, renderPostsTab, renderProfitability, renderQuality, renderReportsHub, renderSOP, renderSales, renderSettings, renderTasksTab, renderTeam, renderTeamProfitability, renderTemplates, renderWorkflowTab, renderWorkload, requestClientRevision, requestReportRevision, resolveEscalation, resumeTimeline, revisionCauseLabel, roleLabelOrClient, runEscalationChecks, runPaymentChecks, salesDiscountBlock, saveAudit, saveBookings, saveCampaignNotes, saveCampaignReports, saveChats, saveClients, saveComments, saveCompensation, saveComplaints, saveContentBank, saveContentPlan, saveDelayNote, saveDiscounts, saveEscalations, saveFeedbackFields, saveFiles, saveHealthNote, saveInvoices, saveKpi, saveLeads, saveMetrics, saveNotifPrefs, saveNotifications, saveOnboarding, savePosts, savePromiseSheet, saveShootNote, saveTeam, saveTemplates, seedBookings, seedClients, seedLeads, seedTeam, selectBooking, sendChatMessage, setActiveCommentStage, setAdminTab, setBackup, setBkFilter, setBookingStatus, setClientAdBudget, setClientDeptTab, setClientExtraCosts, setClientPackage, setClientRevenue, setClientTab, setEscalationStatus, setFileVersion, setInvoiceAmount, setInvoiceLateReason, setInvoiceReceipt, setLeadStage, setMemberField, setMemberLoad, setMemberRate, setPhotographerLimit, setPortalTab, setSubTab, setTaskStatus, showPauseBox, skipStageRating, stageBaseline, stageColorAt, startNewMonthCycle, startTaskTimer, statusLabel, subTabsBar, submitClientComplaint, submitDiscountRequest, submitNps, submitStageRating, suggestFileName, suggestedCompensation, taskTotalMinutes, today, toggleChecklistItem, toggleClientAi, toggleFirst48, toggleFolder, togglePaymentHold, togglePrefChannel, togglePrefType, toggleRenewalDiscount, toggleVip, tryAdminLogin, tryClientLogin, onLoginRoleChange, can, myRole, myDept, isExec, visibleClients, myOpenStages, myTasks, myBookings, myWorkStats, quickActionsFor, renderMyWork, renderMyWorkRouter, renderPhotographerWS, renderDesignerWS, renderVideoEditorWS, renderMediaBuyerWS, renderCeoDashboard, renderTeamProfitabilityGuarded, saveShootBrief, shootBriefEmpty, uid, updateCampaignRec, updateCompensation, updateComplaint, updateTemplate, useSuggestion, validFileName, stageDone, canActOnStage, lockedGateHTML, addSchedPost, removeSchedPost, requestPause, decidePause, a11yLabelPass, fin, saveBiz, curMonth, monthAdd, monthsBack, quarterOf, quarterMonths, kd, pct, doneAt, pkgPieces, pkgReels, isFreelancer, memberSalary, memberMonthHours, memberHourCost, activeTeam, freelancerLines, expensesFor, clientRevenue, clientLaborCost, clientEconomics, pnl, budgetFor, varianceRows, breakEven, packageEconomics, unitMetrics, cashForecast, closeChecklist, closeMonth, addExpense, decideExpense, stopExpense, markFreelancerPaid, setFin, subscriptionsDue, workingDays, leaveDaysInMonth, onLeave, memberAvailHours, memberDemandHours, memberUtil, deptUtil, recordCapacity, hiringSignals, capacityHeadroom, suggestAssignee, applySuggestedAssignment, bottleneckReport, renewalRadar, addAccessGrant, revokeAccessGrant, autoRisks, addRisk, updateRisk, leaveBalance, requestLeave, decideLeave, kpiQuarterAvg, bonusMultiplier, quarterFinance, bonusPlan, approveBonus, saveCheckin, saveReview, toggleOnboard, offboardMember, submitSurvey, enps, saveMemberFile, openJob, addCandidate, moveCandidate, weeklyKey, weeklyReportTick, bizStat, bizTable, utilBadge, bizLeaderBanner, renderPnlCenter, memberEconomics, renderPeopleEconomics, renderOpsCenter, weeklyReportData, renderWeeklyReport, printWeeklyReport, renderHrCenter, renderMyHrPanel, renderSalesCapacityBanner, G, canGrowth, latestReports, pctDelta, deltaTxt, isAwarenessName, primaryResults, nameTokens, accountNameCheck, accountOwner, addLinkedAccount, markAccountLinked, removeLinkedAccount, setGrowth, clientReadiness, clientAudit, auditTask, windowMetrics, dayShift, addCampaignChange, recordChangeAfter, changeVerdict, reverseChange, changeForm, changeRow, changeReview, renderChangeReview, saveOutcomes, reportData, plainCommentary, saveReportNotes, reportGateProblem, renderPlainReport, renderPortalResults, waitingOnUs, renderWaiting, renderGrowthTab, renderAuditBoard, bonusTier, memberActivity, kpiQuarterDetail, memberBonusTarget, memberBonus, renderMyBonusCard, renderBonusAdmin, adsRhythmOn, adsOnly, AD, isWorkDay, weekStart, nowHourKw, rhythmOwner, setClientService, workDaysBack, dailyDone, weekChanges, rhythmStatus, rhythmCompliance, lastActivity, saveDailyCheck, saveNoChangeDecision, weeklyUpdateDraft, sendWeeklyUpdate, adsRhythmTick, rhythmStrip, dailyForm, renderAdsRhythmTab, renderAdsTimeline, renderPortalAdsActivity, renderMyAdsToday, renderAdsBoard, salesTargetFor, leadFirstTouch, salesKpi, checkLeadFollowups, touchLead, renderSalesKpiCard, setSalesTarget}); }catch(e){ console.warn('export failed', e); }
 
 const __LIVE_CFG = window.AGENCY_LIVE_CONFIG; const __LIVE_ON = !!(__LIVE_CFG && __LIVE_CFG.url && !/YOUR_/.test(__LIVE_CFG.url));
 if(!__LIVE_ON) loadAll().catch(err=>{
