@@ -17,12 +17,13 @@
   const SINGLE = new Set(['chats','notifprefs','bonusRuns','closes','capHistory','finSettings','freelancerPaid']);
   const NEWEST_FIRST = new Set(['audit','notifications','comments','campaignChanges','contentbank']);
   const SPLIT = {
-    team:       {to:'salaries',   keys:['monthlySalary','settlement'], canWrite:()=>LIVE.role()==='ceo'},
-    finSettings:{to:'finPrivate', keys:['revenueTarget','cashOnHand','collectionRate','budget','varianceThreshold','marginFloor','bonusBudget','salesCommissionPct','commissionScope'], canWrite:()=>LIVE.role()==='ceo'},
+    team:       {to:'salaries',   keys:['monthlySalary','settlement'], canWrite:()=>can('seeSalaries')},
+    finSettings:{to:'finPrivate', keys:['revenueTarget','cashOnHand','collectionRate','budget','varianceThreshold','marginFloor','bonusBudget','salesCommissionPct','commissionScope'], canWrite:()=>can('approveExpense')},
   };
   const STATE_KEY = {team:'team', clients:'clients', bookings:'bookings', chats:'chats', metrics:'metrics', posts:'posts', files:'files', leads:'leads', complaints:'complaints', notifications:'notifications', comments:'comments', audit:'audit', escalations:'escalations', contentbank:'contentBank', notifprefs:'notifPrefs', compensation:'compensation', kpi:'kpiEvents', templates:'templates', invoices:'invoices', discounts:'discountRequests', campaigns:'campaignReports',
     expenses:'expenses', leaves:'leaves', checkins:'checkins', reviews:'reviews', bonusRuns:'bonusRuns', risks:'risks', accessGrants:'accessGrants', surveys:'surveys', closes:'closes', capHistory:'capHistory', finSettings:'finSettings', freelancerPaid:'freelancerPaid', jobs:'jobs', candidates:'candidates', churnLog:'churnLog', campaignChanges:'campaignChanges', extras:'extras'};
   LIVE.role = ()=> LIVE.profile ? LIVE.profile.role : null;
+  LIVE.isAdmin = ()=> !!(LIVE.profile && LIVE.profile.is_admin && LIVE.profile.active);
   const coll = key => String(key).replace(/^agency_/,'');
   const hash = s => { let h=5381; for(let i=0;i<s.length;i++) h=((h<<5)+h+s.charCodeAt(i))|0; return (h>>>0).toString(36); };
   const pick = (o,ks)=>{ const r={}; ks.forEach(k=>{ if(o && o[k]!==undefined) r[k]=o[k]; }); return r; };
@@ -159,6 +160,7 @@
     if(!p || !p.role || !p.active){ STATE.view='login'; LIVE.authMode='pending'; STATE.loaded=true; render(); return; }
     if(LIVE.needPassword || !p.password_set){ STATE.view='login'; LIVE.authMode='setpass'; STATE.loaded=true; render(); return; }
     STATE.myPerms = (p.perms && typeof p.perms==='object') ? p.perms : {};
+    STATE.isAdmin = !!p.is_admin;
     STATE.loaded=false; render();
     await prefetch();
     if(p.role==='client'){
@@ -273,7 +275,7 @@
   }
   function newDraft(){ return {name:'', email:'', role:'account_manager', member:'__new__', client:'', pass:genTempPass(), perms:{}}; }
   window.renderUsersAdmin = function(){
-    if(LIVE.role()!=='ceo') return `<div class="empty"><div class="big">🔒</div>المستخدمون والصلاحيات لأدمن النظام فقط.</div>`;
+    if(!LIVE.isAdmin()) return `<div class="empty"><div class="big">🔒</div>المستخدمون والصلاحيات لأدمن النظام فقط.</div>`;
     if(!LIVE.usersLoaded){ loadUsers(); return `<div class="empty">...جارِ تحميل المستخدمين</div>`; }
     const d = LIVE.draft = LIVE.draft || newDraft(), me = LIVE.user.id;
     const list = LIVE.profiles.slice().sort((a,b)=>(a.user_id===me?-1:(b.user_id===me?1:0)) || ((a.active?0:1)-(b.active?0:1)) || String(a.display_name||a.email||'').localeCompare(String(b.display_name||b.email||''),'ar'));
@@ -288,7 +290,7 @@
     <div class="card"><h3>➕ إنشاء مستخدم</h3>
       <div class="form-grid">
         <div class="field"><label>الاسم</label><input id="lu-name" value="${esc(d.name)}" oninput="AGENCY_LIVE.draft.name=this.value"/></div>
-        <div class="field"><label>البريد الإلكتروني</label><input id="lu-email" type="email" dir="ltr" autocomplete="off" value="${esc(d.email)}" oninput="AGENCY_LIVE.draft.email=this.value"/></div>
+        <div class="field"><label>البريد الإلكتروني</label><input id="lu-email" type="email" dir="ltr" autocomplete="off" value="${esc(d.email)}" oninput="AGENCY_LIVE.draft.email=this.value" onchange="liveDraftEmail(this.value)"/></div>
         <div class="field"><label>الوظيفة</label><select id="lu-role" onchange="liveDraftRole(this.value)">${roleOpts(d.role)}</select></div>
         ${d.role==='client'
           ? `<div class="field"><label>العميل</label><select id="lu-client" onchange="AGENCY_LIVE.draft.client=this.value">${clientOpts(d.client)}</select></div>`
@@ -307,8 +309,14 @@
   function acctCard(p){
     const me = p.user_id===LIVE.user.id, role=p.role, off=!p.active;
     const name = esc(p.display_name || (p.email||'').split('@')[0] || '—');
-    if(me) return `<div class="acct-card me"><div class="acct-head"><div><div class="acct-name">${name} <span class="badge client-visible">🛡️ أدمن النظام (أنت)</span></div><div class="acct-sub" dir="ltr">${esc(p.email||'')}</div></div></div>
-      <p class="hint" style="margin-bottom:0;">كل الصلاحيات مفتوحة لك. لا يمكن منح صلاحية الأدمن لأي حساب آخر، ولا يمكن إيقاف حسابك.</p></div>`;
+    if(me || p.is_admin){
+      const ownJob = `<select onchange="liveSetRole('${p.user_id}', this.value)" aria-label="مسماك الوظيفي">${jobOpts().map(([k,v])=>`<option value="${k}" ${role===k?'selected':''}>${esc(v)}</option>`).join('')}</select>`;
+      const ownLink = `<select onchange="liveSetLink('${p.user_id}','member_id', this.value)" aria-label="ملفك في الفريق"><option value="">${p.member_id?'— بدون ملف موظف —':'⚠️ اربط حسابك بملفك في الفريق'}</option>${STATE.team.filter(m=>m.active!==false).map(m=>`<option value="${esc(m.id)}" ${p.member_id===m.id?'selected':''}>${esc(m.name)} — ${esc(deptLabel(m.role))}</option>`).join('')}</select>`;
+      return `<div class="acct-card me"><div class="acct-head"><div><div class="acct-name">${name} <span class="badge client-visible">🛡️ أدمن النظام${me?' (أنت)':''}</span> ${role?`<span class="badge internal">${esc(roleLabel(role))}</span>`:''}</div>
+        <div class="acct-sub"><span dir="ltr">${esc(p.email||'')}</span>${p.member_id?' · مرتبط بـ: '+esc(memberName(p.member_id)):''}</div></div></div>
+        <p class="hint" style="margin-bottom:0;">كل الصلاحيات مفتوحة لك مهما كان مسماك الوظيفي. صفة «أدمن النظام» لا تنتقل لحساب ثاني، ولا يمكن إيقاف حسابك.</p>
+        ${me?`<div class="acct-actions"><span class="hint" style="margin:0;">مسماك الوظيفي:</span>${ownJob}<span class="hint" style="margin:0;">ملفك في الفريق:</span>${ownLink}</div>`:''}</div>`;
+    }
     const ov = p.perms||{}, n = role && role!=='client' ? permChangedCount(role, ov) : 0;
     const linked = role==='client' ? ((STATE.clients.find(c=>c.id===p.client_id)||{}).company || '') : (p.member_id ? memberName(p.member_id) : '');
     const status = !role ? '<span class="badge internal">بلا صلاحية</span>' : (off ? '<span class="badge risk">موقوف</span>' : (p.password_set ? '<span class="badge client-visible">نشط</span>' : '<span class="badge internal">بانتظار أول دخول</span>'));
@@ -337,6 +345,10 @@
   const PERM_LABEL = k=>{ for(const g of PERM_GROUPS) for(const it of g.items) if(it[0]===k) return it[1]; return k; };
   window.liveDraftRole = function(v){ const d=LIVE.draft; d.role=v; d.perms={}; render(); };
   window.liveDraftPerm = function(k, val){ const d=LIVE.draft; d.perms=nextPerms(d.role, d.perms, k, val); render(); };
+  /* typing an e-mail that already belongs to a team member links the account to that member */
+  window.liveDraftEmail = function(v){ const d=LIVE.draft, e=String(v||'').trim().toLowerCase(); d.email=v;
+    const m=e && STATE.team.find(x=>(x.email||'').toLowerCase()===e);
+    if(m && d.role!=='client' && (d.member==='__new__' || !d.member)){ d.member=m.id; const n=document.getElementById('lu-name'); if(n && !n.value.trim()){ d.name=m.name; } setTimeout(render, 0); } };
   window.liveNewPass = function(){ LIVE.draft.pass=genTempPass(); render(); };
   window.liveHideCred = function(){ LIVE.cred=null; STATE._credMsg=''; render(); };
   window.liveCreateUser = async function(){
@@ -348,7 +360,7 @@
     if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)){ alert('اكتب بريداً صحيحاً.'); return; }
     if(pass.length<8){ alert('كلمة المرور المؤقتة 8 أحرف على الأقل.'); return; }
     const old=LIVE.profiles.find(p=>(p.email||'').toLowerCase()===email);
-    if(old && old.role==='ceo'){ alert('هذا بريد أدمن النظام.'); return; }
+    if(old && old.is_admin){ alert('هذا بريد أدمن النظام.'); return; }
     if(old && !confirm('هذا البريد له حساب مسبقاً.\nتحديث وظيفته وصلاحياته وإعطاؤه كلمة المرور المؤقتة الجديدة؟')) return;
     let member_id=null, client_id=null, newMember=null;
     if(d.role==='client'){ client_id=d.client||g('lu-client'); if(!client_id){ alert('اختر العميل — أضفه أولاً من «العملاء».'); return; } }
@@ -386,19 +398,25 @@
     render();
   };
   window.liveSetRole = async function(uidv, role){
-    const p=LIVE.profiles.find(x=>x.user_id===uidv); if(!p || !role || role==='ceo'){ render(); return; }
-    if(!confirm(`تغيير وظيفة ${p.display_name||p.email} إلى «${roleLabel(role)}»؟\nصلاحياته ترجع لصلاحيات الوظيفة الجديدة.`)){ render(); return; }
-    const patch={role, perms:{}};
+    const p=LIVE.profiles.find(x=>x.user_id===uidv); if(!p || !role){ render(); return; }
+    const self = uidv===LIVE.user.id;
+    if(self && role==='client'){ render(); return; }
+    if(!confirm(self?`تغيير مسماك الوظيفي إلى «${roleLabel(role)}»؟\nتبقى أدمن النظام بكل الصلاحيات.`:`تغيير وظيفة ${p.display_name||p.email} إلى «${roleLabel(role)}»؟\nصلاحياته ترجع لصلاحيات الوظيفة الجديدة.`)){ render(); return; }
+    const patch=self? {role} : {role, perms:{}};
     if(role==='client') patch.member_id=null;
     else { patch.client_id=null; if(!p.member_id){ const m=STATE.team.find(x=>(x.email||'').toLowerCase()===(p.email||'').toLowerCase()); if(m) patch.member_id=m.id; } }
     const err=await updateProfile(uidv, patch);
-    if(err) alert('تعذّر التغيير: '+err); else logAudit(null,'تغيير وظيفة مستخدم', `${p.display_name||p.email}: ${roleLabel(role)}`);
+    if(err){ alert('تعذّر التغيير: '+err); render(); return; }
+    logAudit(null,'تغيير وظيفة مستخدم', `${p.display_name||p.email}: ${roleLabel(role)}`);
+    if(self){ location.reload(); return; }
     render();
   };
   window.liveSetLink = async function(uidv, field, val){
     const p=LIVE.profiles.find(x=>x.user_id===uidv); if(!p || !['member_id','client_id'].includes(field)) return;
     const err=await updateProfile(uidv, {[field]: val||null});
-    if(err) alert('تعذّر الربط: '+err); else logAudit(null,'ربط حساب مستخدم', `${p.display_name||p.email}`);
+    if(err){ alert('تعذّر الربط: '+err); render(); return; }
+    logAudit(null,'ربط حساب مستخدم', `${p.display_name||p.email}`);
+    if(uidv===LIVE.user.id){ location.reload(); return; }
     render();
   };
   window.liveStartReset = function(uidv){ LIVE.resetFor=uidv; LIVE.resetPass=genTempPass(); render(); };
@@ -448,7 +466,7 @@
     if(document.querySelector('details[open]')) return;
     try{
       const {data:me}=await sb.from('profiles').select('*').eq('user_id', LIVE.user.id).maybeSingle();
-      if(!me || !me.active || me.role!==LIVE.profile.role){ LIVE.profile=me; if(!me || !me.active){ STATE.view='login'; LIVE.authMode='pending'; render(); return; } location.reload(); return; }
+      if(!me || !me.active || me.role!==LIVE.profile.role || !!me.is_admin!==!!LIVE.profile.is_admin || me.member_id!==LIVE.profile.member_id){ LIVE.profile=me; if(!me || !me.active){ STATE.view='login'; LIVE.authMode='pending'; render(); return; } location.reload(); return; }
       LIVE.profile=me; STATE.myPerms=(me.perms && typeof me.perms==='object')? me.perms : {};
       await prefetch();
       Object.entries(STATE_KEY).forEach(([c,k])=>{
