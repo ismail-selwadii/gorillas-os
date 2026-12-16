@@ -636,6 +636,32 @@ h1,h2,h3,.display,.section-title,.client-name,.brand-name{ font-family:var(--fon
 .cred-box{ border:1.5px dashed var(--accent); background:var(--accent-soft); border-radius:12px; padding:12px 14px; margin:10px 0; }
 .cred-box pre{ white-space:pre-wrap; word-break:break-word; font-family:inherit; font-size:13px; margin:8px 0 10px; background:#fff; border-radius:8px; padding:10px; }
 .admin-only-list{ margin:6px 0; padding-inline-start:4px; list-style:none; } .admin-only-list li{ font-size:13px; margin:4px 0; }
+/* ---- sales leads dashboard ---- */
+.chip-btn.on{ background:var(--accent); border-color:var(--accent); color:#fff; }
+.lead-scope{ display:flex; gap:6px; align-items:center; }
+.stat-card.warn .num{ color:var(--warn-ink); }
+.lead-sum{ display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-weight:600; flex:1; min-width:0; }
+.lead-sum b{ font-weight:800; }
+.lead-co{ color:var(--text-mute); font-weight:600; }
+.lead-meta{ font-size:12px; color:var(--text-mute); font-weight:600; width:100%; }
+.lead-actions{ display:flex; flex-wrap:wrap; gap:8px; margin:6px 0 12px; }
+.lead-actions a.btn{ text-decoration:none; }
+.lead-grid{ display:grid; grid-template-columns:repeat(auto-fill,minmax(180px,1fr)); gap:8px; }
+.lead-grid > div{ background:var(--paper-2); border-radius:10px; padding:8px 10px; min-width:0; }
+.lead-grid span{ display:block; font-size:11px; color:var(--text-mute); font-weight:700; margin-bottom:2px; }
+.lead-grid b, .lead-grid a{ font-size:13px; word-break:break-word; }
+.lead-qual{ display:flex; flex-wrap:wrap; gap:4px 16px; }
+.lead-tl{ display:flex; flex-direction:column; gap:6px; font-size:12.5px; }
+.lead-tl > div{ border-right:3px solid var(--line); padding:4px 10px; }
+.lead-note{ color:var(--text); margin-top:2px; white-space:pre-wrap; }
+.lead-st{ color:var(--text-mute); }
+.lead-filters{ display:flex; flex-wrap:wrap; gap:8px; margin:14px 0 4px; }
+.lead-filters input, .lead-filters select{ padding:8px 10px; border-radius:10px; border:1.5px solid var(--line); font:inherit; font-size:13px; background:var(--paper); }
+.lead-filters input{ flex:1 1 220px; }
+.lead-code{ direction:ltr; text-align:left; background:#0f1726; color:#e6edf7; border-radius:10px; padding:12px; font-size:11.5px; line-height:1.55; max-height:260px; overflow:auto; white-space:pre; font-family:ui-monospace,Menlo,Consolas,monospace; }
+.lead-copy{ display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.lead-copy code{ direction:ltr; background:var(--paper-2); padding:6px 8px; border-radius:8px; font-size:12px; word-break:break-all; }
+@media (max-width:600px){ .lead-grid{ grid-template-columns:1fr 1fr; } }
 </style>
 </head>
 <body>
@@ -1232,13 +1258,13 @@ function resolveEscalation(id){ const e=STATE.escalations.find(x=>x.id===id); if
 function setEscalationStatus(id, status){ const e=STATE.escalations.find(x=>x.id===id); if(e){ e.status=status; saveEscalations(); render(); } }
 
 /* ---- notifications ---- */
-function pushNotification(clientId, targets, message){
+function pushNotification(clientId, targets, message, memberId){
   const client = STATE.clients.find(x=>x.id===clientId);
   const stage = client?currentStage(client):null;
   (Array.isArray(targets)?targets:[targets]).forEach(t=>{
     if(!t) return;
     const waMessage = `مرحباً،\nلديك تحديث بخصوص "${client?client.company:''}"${stage?(' — مرحلة: '+stage.label):''}.\nالمطلوب: ${message}\nيرجى الدخول إلى نظام Gorillas AgencyOS لمراجعة التفاصيل واتخاذ الإجراء.\n(النقاش والتعليقات تتم داخل النظام فقط، وليس عبر واتساب)`;
-    STATE.notifications.unshift({id:uid('nt'), clientId, target:t, message, waMessage, date:nowIso(), read:false});
+    STATE.notifications.unshift(Object.assign({id:uid('nt'), clientId, target:t, message, waMessage, date:nowIso(), read:false}, memberId&&t==='sales'?{memberId}:{}));
   });
   saveNotifications();
 }
@@ -2386,6 +2412,7 @@ async function loadAll(){
       STATE[k] = v; await appStore().set('agency_'+k, JSON.stringify(v), true);
     }
   }
+  try{ const r = await appStore().get('agency_leadSettings', true); STATE.leadSettings = JSON.parse(r.value)||{}; }catch(e){ STATE.leadSettings = {}; }
   /* settings added in later versions get their defaults without overwriting edits */
   STATE.finSettings = Object.assign(JSON.parse(JSON.stringify(FIN_DEFAULTS)), STATE.finSettings||{});
   STATE.finSettings.budget = Object.assign({}, FIN_DEFAULTS.budget, STATE.finSettings.budget||{});
@@ -2427,7 +2454,10 @@ async function loadAll(){
     if(!l.createdAt) l.createdAt=(l.date||today())+'T09:00:00.000Z';
     if(!l.history) l.history=[{stage:l.stage, at:l.createdAt}];
     if(!l.touches) l.touches=[]; if(!l.missed) l.missed=[];
-    if(l.nextFollowUp===undefined) l.nextFollowUp = LEAD_OPEN(l.stage)? today() : null; });
+    if(l.nextFollowUp===undefined) l.nextFollowUp = LEAD_OPEN(l.stage)? today() : null;
+    if(!l.activities) l.activities=[]; if(!l.qual) l.qual={}; if(!l.priority) l.priority=leadPriorityOf(l);
+    if(!l.firstContactAt && l.touches.length) l.firstContactAt=l.touches[0];
+    if(!l.firstContactAt && l.stage!==LEAD_STAGES[0]) l.firstContactAt=((l.history||[]).find(h=>h.stage!==LEAD_STAGES[0])||{}).at||l.createdAt; });
 
   if(STATE.currentRole!=='client') runEscalationChecks();
   if(!window.AGENCY_LIVE || can('manageInvoices')) runPaymentChecks();
@@ -2436,7 +2466,7 @@ async function loadAll(){
     if(!L || can('seePnL')) weeklyReportTick();
     if(!L || (STATE.currentRole && STATE.currentRole!=='client')) adsRhythmTick();
     if(!L || (STATE.currentRole && STATE.currentRole!=='client')) extrasTick();
-    if(!L || can('manageLeads')) checkLeadFollowups();
+    if(!L || can('manageLeads')){ checkLeadFollowups(); leadSlaSweep(); }
   }catch(e){ console.warn('biz tick', e); }
   STATE.loaded = true; render();
 }
@@ -2767,7 +2797,7 @@ function addClient(){
   const ps=c.promiseSheet; SERVICE_CATALOG.filter(x=>x.promise && keys.includes(x.k)).forEach(x=>{ ps[x.promise] = (d.services[x.k].d||'✔').trim(); });
   ps.other = c.services.filter(x=>!svcDef(x.k).promise).map(x=>x.t+(x.d?' ('+x.d+')':'')).join(' · ');
   STATE.clients.push(c);
-  if(d.leadId){ const l=STATE.leads.find(x=>x.id===d.leadId); if(l){ l.clientId=c.id; if(l.stage!=='تم البيع'){ l.history=(l.history||[]).concat([{stage:'تم البيع', at:nowIso()}]); l.stage='تم البيع'; l.wonAt=nowIso(); l.nextFollowUp=null; } saveLeads(); } }
+  if(d.leadId){ const l=STATE.leads.find(x=>x.id===d.leadId); if(l){ l.clientId=c.id; if(!(parseFloat(l.value)>0)) l.value=String(clientMonthlyValue(c)||''); if(l.stage!=='تم البيع'){ l.history=(l.history||[]).concat([{stage:'تم البيع', at:nowIso()}]); l.stage='تم البيع'; l.wonAt=nowIso(); l.nextFollowUp=null; } saveLeads(); } }
   logAudit(c.id, 'إضافة عميل بعقد', `${PACKAGES[d.pkg].label}${pr.off?' · '+pr.off.label+' '+pr.total+' '+BILLING.currency+(pr.amt?' (خصم إضافي '+pr.amt+')':''):' · '+pr.total+' '+BILLING.currency+' شهرياً'} · المصدر: ${d.source} · صاحب البيعة: ${c.salesOwner?memberName(c.salesOwner):'لا أحد'}`);
   saveClients();
   if(can('manageInvoices')) autoGenerateInvoices();
@@ -3352,32 +3382,230 @@ function addFile(clientId){
 }
 function removeFile(id){ STATE.files = STATE.files.filter(f=>f.id!==id); saveFiles(); render(); }
 
-/* ============== leads ============== */
+/* ============== leads — the sales follow-up dashboard ==============
+   Rules taken from the sales playbook: speed to lead (first touch inside the response window), every open lead has an
+   owner + a next step + a date, priority P0/P1/P2 by fit × intent, stage exit criteria, quiet/stuck/overdue signals,
+   objections handled by type, loss reason required. Leads from Meta arrive through the lead-intake service. */
+const LEAD_DEFAULTS = {assignMode:'kpi', fixedMember:'', slaMinutes:15, workStart:'09:00', workEnd:'18:00', workDays:[0,1,2,3,4,6], quietDays:7, stuckDays:14};
+function leadCfg(){ return Object.assign({}, LEAD_DEFAULTS, STATE.leadSettings||{}); }
+const LEAD_PRI = {P0:{l:'🔥 P0 ساخن', c:'risk', h:'مناسب ومستعجل — تواصل فوراً'}, P1:{l:'P1 مهم', c:'internal', h:'مناسب — تواصل خلال وقت الرد'}, P2:{l:'P2', c:'', h:'غير واضح — سؤال واحد يحسم'}};
+const LEAD_ACT_TYPES = ['اتصال','واتساب','اجتماع','إيميل','زيارة'];
+const LEAD_OUTCOMES = [{k:'reached', l:'تم التواصل'},{k:'interested', l:'مهتم — نكمل'},{k:'noanswer', l:'ما رد'},{k:'later', l:'طلب نتواصل لاحقاً'},{k:'objection', l:'عنده اعتراض'},{k:'notint', l:'غير مهتم'}];
+const LEAD_OBJECTIONS = [
+  {k:'price', l:'السعر / القيمة', track:'فاهم عليك، الميزانية مهمة. خلني أسألك: لو الإعلانات جابت لك [هدفه] بالشهر، كم يسوى هذا لنشاطك؟ الباقة مو مصروف، هي اللي تجيب العملاء — ونقدر نبدأ بالباقة الأصغر ونكبر مع النتائج. يناسبك نبدأ فيها؟', dont:'لا تعطي خصم من نفسك ولا تنزل السعر بالمكالمة — أي خصم يمر على «اعتماد الخصومات».'},
+  {k:'timing', l:'التوقيت — «مو الحين»', track:'ولا يهمك. بس عشان أفهم: وش اللي لازم يصير عشان يكون الوقت مناسب؟ كل شهر بدون إعلانات يعني عملاء يروحون للمنافسين. أحجز لك مكالمة [موعد] نراجع فيها خطة جاهزة لك؟', dont:'لا تقفل بـ «أوكي كلمني وقت ما تبي» — لازم موعد متابعة محدد.'},
+  {k:'competitor', l:'يقارن / عنده وكالة', track:'حلو إنك تقارن. وش أهم شي عندك بالوكالة؟ وش اللي ما عجبك مع الحالية؟ عندنا تقرير شهري واضح ومتابعة أسبوعية للإعلانات — تحب أوريك مثال من شغلنا؟', dont:'لا تتكلم سلبي عن المنافس — اسأل واسمع.'},
+  {k:'trust', l:'الثقة — «جربنا وما نفع»', track:'أفهم، التجربة السيئة تخلي الواحد يتردد. وش اللي ما نفع بالضبط؟ نبدأ معك بأهداف واضحة تشوفها بنفسك كل أسبوع، وإذا ما مشت الأمور تعرف من أول شهر.', dont:'لا تعد بأرقام مضمونة — استخدم نتيجة حقيقية من عملائنا فقط.'},
+  {k:'authority', l:'«أرجع لشريكي / المدير»', track:'أكيد، القرار مشترك. وش أكثر شي يهم شريكك؟ يناسب نسوي مكالمة قصيرة نحن الثلاثة [موعد] عشان يسمع الخطة مباشرة؟', dont:'لا تكتفي بإرسال العرض — حاول تجيب صاحب القرار للمكالمة.'},
+  {k:'status', l:'مرتاح على وضعه', track:'حلو إن الأمور ماشية. بس لو ضاعفنا اللي عندك، وش يفرق معك؟ بدون أي التزام: أعطيك تحليل سريع لحسابك وتقرر بعدها.', dont:'لا تضغط — اعرض قيمة مجانية صغيرة (تحليل الحساب) وحدد موعد.'},
+];
+const LOSS_CATS = ['السعر','اختار وكالة ثانية','ما رد نهائياً','التوقيت — مو جاهز','الميزانية أقل من باقاتنا','خارج نطاق خدماتنا','أخرى'];
+const LEAD_QUAL = [['need','الاحتياج واضح'],['budget','الميزانية معروفة'],['decider','نكلم صاحب القرار'],['timing','التوقيت معروف']];
+const STAGE_EXIT = {
+  'عميل محتمل جديد':'تواصل أول مرة قبل ما ينتهي وقت الرد',
+  'تم التواصل':'اعرف احتياجه وميزانيته وصاحب القرار وتوقيته',
+  'مؤهل':'احجز مكالمة أو اجتماع استكشافي',
+  'تم حجز مكالمة استكشافية':'بعد المكالمة أرسل العرض بالقيمة',
+  'تم إرسال العرض':'تابع خلال 48 ساعة وعالج الاعتراضات',
+  'تفاوض':'اتفقوا على الباقة والسعر — أي خصم يحتاج اعتماد',
+  'تم إرسال العقد':'تابع التوقيع والدفع',
+};
+const LEAD_SERVICES = ['إدارة إعلانات','محتوى وتصوير','باقة تسويق كاملة','تصميم','غير محدد'];
+const LEAD_STARTS = ['فوراً','خلال شهر','بس أستفسر'];
+
+function leadWaNumber(p){ let d=String(p||'').replace(/[^0-9]/g,''); if(d.startsWith('00')) d=d.slice(2); if(/^[2569]\d{7}$/.test(d)) d='965'+d; return d; }
+function leadPhoneKey(p){ const d=String(p||'').replace(/[^0-9]/g,''); return d.length>=8? d.slice(-8) : ''; }
+function leadIg(v){ const t=String(v||'').trim(); if(!t) return ''; const m=t.match(/instagram\.com\/([A-Za-z0-9._]+)/i); const h=(m?m[1]:t.replace(/^@/,'')).replace(/[^A-Za-z0-9._]/g,'').toLowerCase(); return h? 'https://instagram.com/'+h : ''; }
+function kwClock(iso){ try{ return new Date(iso).toLocaleTimeString('ar-KW-u-nu-latn',{hour:'numeric', minute:'2-digit', timeZone:'Asia/Kuwait'}); }catch(e){ return String(iso||'').slice(11,16); } }
+function kwDay(iso){ try{ return new Date(iso).toLocaleDateString('ar-KW-u-nu-latn',{weekday:'short', day:'numeric', month:'short', timeZone:'Asia/Kuwait'}); }catch(e){ return String(iso||'').slice(0,10); } }
+function fmtMins(m){ m=Math.abs(Math.round(m)); if(m<60) return m+' د'; if(m<1440) return Math.floor(m/60)+' س'+(m%60?' '+(m%60)+' د':''); return Math.floor(m/1440)+' يوم'; }
+function leadLastActivity(l){ return [l.lastTouch, ((l.history||[]).slice(-1)[0]||{}).at, l.createdAt].filter(Boolean).sort().pop()||null; }
+function leadStageSince(l){ const h=(l.history||[]).filter(x=>x.stage===l.stage).pop(); return h? h.at : (l.createdAt||null); }
+function leadWaiting(l){ return l.stage===LEAD_STAGES[0] && !l.firstContactAt; }
+function leadSalesPeople(){ return activeTeam().filter(m=>m.role==='sales' && !m.loginDisabled); }
+function canAssignLeads(){ return isAdmin() || myRole()==='ceo'; }
+
+/* first-response deadline inside working hours (Kuwait time, UTC+3) — same rule as the intake service */
+function leadSlaDue(ms){
+  const cfg=leadCfg(), hm=t=>{ const [h,m]=String(t||'0:0').split(':').map(Number); return (h||0)*60+(m||0); };
+  const sla=Math.max(1, Number(cfg.slaMinutes)||15), ws=hm(cfg.workStart), we=hm(cfg.workEnd), days=(cfg.workDays&&cfg.workDays.length?cfg.workDays:LEAD_DEFAULTS.workDays).map(Number);
+  const local=new Date(ms+180*60000);
+  for(let add=0; add<8; add++){
+    const day=new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()+add));
+    if(!days.includes(day.getUTCDay())) continue;
+    const ds=day.getTime()+ws*60000, de=day.getTime()+we*60000, now=local.getTime(); let st;
+    if(add===0){ if(now>=de) continue; st=Math.max(now, ds); } else st=ds;
+    return new Date(st+sla*60000-180*60000).toISOString();
+  }
+  return new Date(ms+sla*60000).toISOString();
+}
+function leadPriorityOf(f){
+  const fit=['company','instagram','service','industry'].filter(k=>f[k]).length, lvl=fit>=3?'strong':(fit>=1?'partial':'weak');
+  const t=String(f.startWhen||''), intent=/فور|الحين|حالا|اليوم|asap|now/i.test(t)?'high':(/استفسار|يستفسر|أستفسر|بس/i.test(t)?'low':'med');
+  if(lvl==='strong' && intent==='high') return 'P0';
+  if((lvl==='strong' && intent==='med') || (lvl==='partial' && intent==='high')) return 'P1';
+  return 'P2';
+}
+/* new lead owner = the salesperson with the highest KPI this month (ties: last month, fewer waiting, longest since last lead) */
+function pickLeadOwner(){
+  const cfg=leadCfg(), td=today(), month=curMonth();
+  if(cfg.assignMode==='manual') return null;
+  if(cfg.assignMode==='fixed'){ const m=STATE.team.find(x=>x.id===cfg.fixedMember && x.active!==false && !x.loginDisabled); if(m) return m.id; }
+  const rows=leadSalesPeople().filter(m=>!onLeave(m.id, td)).map(m=>({m, k:salesKpi(m.id, month).score, kp:salesKpi(m.id, monthAdd(month,-1)).score,
+    waiting:STATE.leads.filter(l=>l.ownerId===m.id && leadWaiting(l)).length,
+    last:STATE.leads.filter(l=>l.ownerId===m.id).map(l=>l.assignedAt||l.createdAt||'').sort().pop()||''}));
+  if(!rows.length) return null;
+  rows.sort((a,b)=>(b.k-a.k)||(b.kp-a.kp)||(a.waiting-b.waiting)||a.last.localeCompare(b.last)||String(a.m.name).localeCompare(String(b.m.name)));
+  return rows[0].m.id;
+}
+function leadDuplicate(l){
+  const pk=leadPhoneKey(l.phone), ig=leadIg(l.instagram);
+  if(!pk && !ig) return null;
+  const hit=x=>(pk && leadPhoneKey(x.phone)===pk) || (ig && leadIg(x.instagram)===ig);
+  const c=STATE.clients.find(hit); if(c) return {kind:'client', id:c.id, name:c.company};
+  const o=STATE.leads.find(x=>x.id!==l.id && hit(x)); if(o) return {kind:'lead', id:o.id, name:o.name+(o.company?' — '+o.company:''), ownerId:o.ownerId||null, open:LEAD_OPEN(o.stage)};
+  return null;
+}
+/* signals that need the salesperson today */
+function leadFlags(l){
+  const f=[], cfg=leadCfg(); if(!LEAD_OPEN(l.stage)) return f;
+  if(leadWaiting(l) && l.slaDue){ const mins=(Date.parse(l.slaDue)-Date.now())/60000; f.push(mins<0? {k:'late', c:'risk', t:'⏱ متأخر '+fmtMins(mins)} : {k:'sla', c:mins<=5?'risk':'internal', t:'⏱ باقي '+fmtMins(mins)}); }
+  if(!leadWaiting(l) && l.nextFollowUp && l.nextFollowUp<today()) f.push({k:'overdue', c:'risk', t:'📞 متابعة فاتت '+l.nextFollowUp});
+  else if(!leadWaiting(l) && l.nextFollowUp===today()) f.push({k:'due', c:'internal', t:'📞 متابعة اليوم'});
+  if(!l.nextFollowUp) f.push({k:'nostep', c:'risk', t:'⚠️ بدون موعد متابعة'});
+  if(!leadWaiting(l) && daysSince(leadLastActivity(l))>=cfg.quietDays) f.push({k:'quiet', c:'internal', t:'💤 ساكت '+daysSince(leadLastActivity(l))+' يوم'});
+  if(daysSince(leadStageSince(l))>=cfg.stuckDays) f.push({k:'stuck', c:'internal', t:'🧱 بنفس المرحلة '+daysSince(leadStageSince(l))+' يوم'});
+  if(l.dupOf) f.push({k:'dup', c:'internal', t:'👥 '+(l.dupOf.kind==='client'?'عميل حالي':'عميل محتمل ثاني')+': '+l.dupOf.name});
+  return f;
+}
+/* once per lead: tell the owner and management when the first-response window passed */
+function leadSlaSweep(){
+  if(window.AGENCY_LIVE && !can('manageLeads')) return;
+  let dirty=false;
+  STATE.leads.forEach(l=>{ if(!leadWaiting(l) || !l.slaDue || l.slaAlerted || Date.parse(l.slaDue)>Date.now()) return;
+    l.slaAlerted=nowIso(); dirty=true;
+    pushNotification(null, ['ceo'], `⏱ تأخر أول تواصل مع ${l.name}${l.company?' ('+l.company+')':''} — المسؤول: ${memberName(l.ownerId)}. وقت الرد انتهى ${kwClock(l.slaDue)}.`);
+  });
+  if(dirty) saveLeads();
+}
+function leadSlots(){
+  const cfg=leadCfg(), out=[]; let t=Date.now()+30*60000;
+  for(let i=0;i<200 && out.length<2;i++){ const d=new Date(Math.ceil(t/1800000)*1800000); const due=leadSlaDue(d.getTime()-(Number(cfg.slaMinutes)||15)*60000);
+    const s=Date.parse(due)-(Number(cfg.slaMinutes)||15)*60000; const pick=Math.max(s, d.getTime());
+    const iso=new Date(Math.ceil(pick/1800000)*1800000).toISOString(); if(!out.length || Date.parse(iso)-Date.parse(out[out.length-1])>=3*3600000) out.push(iso); t=Date.parse(iso)+3*3600000; }
+  return out.map(x=>(x.slice(0,10)===new Date(Date.now()+180*60000).toISOString().slice(0,10)?'اليوم ':kwDay(x)+' ')+'الساعة '+kwClock(x));
+}
+function leadWaText(l){
+  const me=(STATE.team.find(m=>m.id===STATE.currentMemberId)||{}).name || (STATE.currentMember&&STATE.currentMember.name) || 'فريق المبيعات';
+  const first=String(l.name||'').split(' ')[0]||'';
+  if(!l.firstContactAt){ const [s1,s2]=leadSlots();
+    return `هلا ${first} 👋 معك ${me} من Gorillas Agency.\nوصلنا طلبك${l.service&&l.service!=='غير محدد'?' بخصوص '+l.service:''}${l.company?' لـ '+l.company:''}، وحاب أفهم أكثر عن نشاطكم عشان أعطيك الخطة الأنسب.\nيناسبك مكالمة قصيرة (10 دقايق) ${s1||'اليوم'} أو ${s2||'بكرة'}؟`; }
+  return `هلا ${first} 👋 معك ${me} من Gorillas Agency — حبيت أتابع معك${l.nextStep?' بخصوص: '+l.nextStep:''}. متى يناسبك نكمل؟`;
+}
+
+/* ---- actions ---- */
 function addLead(){
-  const name = document.getElementById('ld-name').value.trim();
-  const company = document.getElementById('ld-company').value.trim();
-  const source = document.getElementById('ld-source').value.trim();
-  const value = document.getElementById('ld-value').value.trim();
-  if(!name) return;
-  const owner = myRole()==='sales' ? STATE.currentMemberId : ((activeTeam().find(m=>m.role==='sales')||{}).id||null);
-  STATE.leads.push({id:uid('ld'), name, company, source, stage:LEAD_STAGES[0], value, score:50, date:today(), createdAt:nowIso(), ownerId:owner, history:[{stage:LEAD_STAGES[0], at:nowIso()}], touches:[], nextFollowUp:today(), missed:[]});
+  if(!can('manageLeads')) return;
+  const g=id=>((document.getElementById(id)||{}).value||'').trim();
+  const name=g('nl-name'), company=g('nl-company'), phone=g('nl-phone');
+  if(!name){ alert('اكتب اسم العميل المحتمل.'); return; }
+  if(!phone && !g('nl-ig')){ alert('اكتب رقمه أو حساب الانستقرام — بدونها ما نقدر نتابع.'); return; }
+  const l={id:uid('ld'), name, company, phone:leadWaNumber(phone), email:'', instagram:leadIg(g('nl-ig')), industry:g('nl-industry'), service:g('nl-service'), startWhen:g('nl-start'),
+    answers:{}, source:g('nl-source')||'غير محدد', sourceDetail:{channel:'يدوي'}, stage:LEAD_STAGES[0], value:g('nl-value'), score:50, date:today(), createdAt:nowIso(),
+    history:[{stage:LEAD_STAGES[0], at:nowIso()}], touches:[], activities:[], missed:[], qual:{}, notes:g('nl-notes'), nextStep:'أول تواصل — اتصال أو واتساب'};
+  l.priority=leadPriorityOf(l);
+  const own=g('nl-owner'); l.ownerId = own==='__auto__' ? pickLeadOwner() : (own||null);
+  if(myRole()==='sales' && !canAssignLeads() && own==='__auto__' && !l.ownerId) l.ownerId=STATE.currentMemberId;
+  l.assignedBy = own==='__auto__'?(leadCfg().assignMode):'manual'; l.assignedAt=nowIso();
+  l.slaDue=leadSlaDue(Date.now()); l.nextFollowUp=l.slaDue.slice(0,10); l.dupOf=leadDuplicate(l);
+  if(l.dupOf && l.dupOf.kind==='lead' && l.dupOf.open && l.dupOf.ownerId && own==='__auto__') l.ownerId=l.dupOf.ownerId;
+  STATE.leads.unshift(l); saveLeads();
+  if(l.ownerId && l.ownerId!==STATE.currentMemberId) pushNotification(null, ['sales'], `📥 عميل محتمل جديد (${l.priority}): ${l.name}${l.company?' — '+l.company:''} — مسند لك. تواصل قبل ${kwClock(l.slaDue)}.`, l.ownerId);
+  logAudit(null,'إضافة عميل محتمل', `${l.name}${l.company?' — '+l.company:''} → ${memberName(l.ownerId)}`);
+  STATE.openPanels=STATE.openPanels||{}; STATE.openPanels['ld-'+l.id]=true; STATE.openPanels['nl-form']=false;
+  showToast('✅ أُضيف'+(l.ownerId?' لـ '+memberName(l.ownerId):' — بانتظار التوزيع')); render();
+}
+function leadById(id){ return STATE.leads.find(x=>x.id===id); }
+function setLeadField(id, field, val){
+  const l=leadById(id); if(!l || !can('manageLeads')) return;
+  if(field==='ownerId'){ if(!canAssignLeads()) return; const from=l.ownerId; l.ownerId=val||null; l.assignedBy='manual'; l.assignedAt=nowIso();
+    if(val) pushNotification(null, ['sales'], `📥 أُسند لك عميل محتمل: ${l.name}${l.company?' — '+l.company:''}`, val);
+    logAudit(null,'توزيع عميل محتمل', `${l.name}: ${memberName(from)} → ${memberName(val)}`); }
+  else if(field==='value'){ l.value=String(parseFloat(val)||''); }
+  else if(field==='instagram'){ l.instagram=leadIg(val); }
+  else if(field==='phone'){ l.phone=leadWaNumber(val); }
+  else if(['priority','notes','nextStep','nextFollowUp','company','name','industry','service','startWhen','email'].includes(field)) l[field]=String(val||'').slice(0,2000);
+  else return;
+  saveLeads(); if(!['notes','nextStep'].includes(field)) render();
+}
+function toggleLeadQual(id, k, on){ const l=leadById(id); if(!l) return; l.qual=Object.assign({}, l.qual||{}, {[k]:!!on}); saveLeads(); render(); }
+function logLeadActivity(id){
+  const l=leadById(id); if(!l || !can('manageLeads')) return;
+  const g=k=>((document.getElementById(k+'-'+id)||{}).value||'').trim();
+  const type=g('la-type')||'اتصال', outcome=g('la-out')||'reached', obj=g('la-obj'), note=g('la-note'), step=g('la-step'), date=g('la-date');
+  const closing = outcome==='notint';
+  if(LEAD_OPEN(l.stage) && !closing && !date){ alert('حدد موعد المتابعة الجاية — كل عميل محتمل مفتوح لازم يكون له خطوة وتاريخ.'); return; }
+  if(date && date<today()){ alert('موعد المتابعة لازم يكون اليوم أو بعده.'); return; }
+  if(outcome==='objection' && !obj){ alert('اختر نوع الاعتراض.'); return; }
+  const at=nowIso();
+  l.activities=(l.activities||[]); l.activities.unshift({id:uid('la'), at, by:STATE.currentMemberId||null, byName:(STATE.currentMember&&STATE.currentMember.name)||'', type, outcome, objection:outcome==='objection'?obj:'', note:note.slice(0,1500)});
+  l.touches=(l.touches||[]).concat([at]); l.lastTouch=at; if(!l.firstContactAt) l.firstContactAt=at;
+  if(l.stage===LEAD_STAGES[0] && outcome!=='noanswer'){ l.stage=LEAD_STAGES[1]; l.history=(l.history||[]).concat([{stage:l.stage, at}]); }
+  if(outcome==='objection') l.lastObjection=obj;
+  if(step) l.nextStep=step.slice(0,300);
+  if(date) l.nextFollowUp=date;
   saveLeads();
-  document.getElementById('ld-name').value=''; document.getElementById('ld-company').value=''; document.getElementById('ld-source').value=''; document.getElementById('ld-value').value='';
+  if(closing){ STATE.leadLossOpen=id; showToast('سجّلنا التواصل — اختر سبب الخسارة لإغلاقه'); }
+  else showToast('✅ سُجّل التواصل'+(date?' · المتابعة '+date:''));
   render();
 }
 function setLeadStage(id, stage){
-  const l=STATE.leads.find(x=>x.id===id); if(!l) return;
-  if(stage==='ضائع'){
-    const reason = window.prompt('سبب خسارة هذا الـ Lead (إلزامي — يُستخدم في تحليل Win/Loss):');
-    if(!reason || !reason.trim()){ render(); return; }
-    l.lossReason = reason.trim();
-  }
-  l.history=(l.history||[]).concat([{stage, at:nowIso()}]);
-  if(stage==='تم البيع'){ l.wonAt=nowIso(); l.nextFollowUp=null; logAudit(null,'إغلاق صفقة', `${l.company} — ${l.value||0} ${BILLING.currency}`); }
+  const l=leadById(id); if(!l || !can('manageLeads') || stage===l.stage) { render(); return; }
+  const q=l.qual||{}, v=parseFloat(l.value)||0;
+  if(stage==='مؤهل' && !q.need){ alert('قبل «مؤهل»: لازم يكون الاحتياج واضح (علّم ✔ «الاحتياج واضح» في التأهيل).'); render(); return; }
+  if(['تم إرسال العرض','تفاوض','تم إرسال العقد','تم البيع'].includes(stage) && !v){ alert('اكتب القيمة المتوقعة (د.ك شهرياً) أولاً — العرض والبيعة تنحسب بالقيمة.'); render(); return; }
+  if(stage==='ضائع'){ STATE.leadLossOpen=id; render(); return; }
+  l.history=(l.history||[]).concat([{stage, at:nowIso()}]); l.stage=stage;
+  if(stage==='تم البيع'){ l.wonAt=nowIso(); l.nextFollowUp=null; logAudit(null,'إغلاق صفقة', `${l.company||l.name} — ${l.value||0} ${BILLING.currency}`);
+    if(!can('manageClients')) pushNotification(null, ['ceo'], `🎉 تم البيع: ${l.name}${l.company?' — '+l.company:''} (${l.value} ${BILLING.currency}) — أضفه كعميل من صفحة العملاء (اختر العميل المحتمل ليُربط ويُحسب لصاحب البيعة).`); }
   else if(!LEAD_OPEN(stage)) l.nextFollowUp=null;
-  l.stage=stage; saveLeads(); render();
+  saveLeads(); showToast(stage==='تم البيع'?'🎉 مبروك! تم البيع':'✅ المرحلة: '+stage); render();
 }
-function removeLead(id){ STATE.leads = STATE.leads.filter(l=>l.id!==id); saveLeads(); render(); }
+function confirmLeadLoss(id){
+  const l=leadById(id); if(!l) return;
+  const cat=(document.getElementById('ll-cat-'+id)||{}).value||'', reason=((document.getElementById('ll-why-'+id)||{}).value||'').trim();
+  if(!cat){ alert('اختر سبب الخسارة.'); return; }
+  if(!reason){ alert('اكتب سطر يوضح وش صار — يفيد بتحليل ليش نخسر صفقات.'); return; }
+  l.lossCategory=cat; l.lossReason=reason.slice(0,500); l.history=(l.history||[]).concat([{stage:'ضائع', at:nowIso()}]); l.stage='ضائع'; l.nextFollowUp=null;
+  STATE.leadLossOpen=null; saveLeads(); logAudit(null,'خسارة عميل محتمل', `${l.name}: ${cat} — ${reason}`); render();
+}
+function leadToClient(id){
+  if(!can('manageClients')){ alert('إضافة العملاء من صلاحية «العملاء والباقات والعقود».'); return; }
+  STATE.openPanels=STATE.openPanels||{}; STATE.openPanels['new-client']=true; setAdminTab('clients'); ncLead(id);
+  setTimeout(()=>{ const f=document.querySelector('.add-fold'); if(f) f.scrollIntoView({block:'start'}); }, 60);
+}
+function removeLead(id){ if(!canAssignLeads()) return; const l=leadById(id); if(!l) return; if(!confirm('حذف «'+l.name+'» نهائياً؟')) return; STATE.leads=STATE.leads.filter(x=>x.id!==id); saveLeads(); logAudit(null,'حذف عميل محتمل', l.name); render(); }
+function leadScope(v){ STATE.leadScope=v; render(); }
+function leadFilterSet(k, v){ STATE.leadFilter=Object.assign({}, STATE.leadFilter||{}, {[k]:v}); render(); }
+function leadSearch(q){ const t=String(q||'').trim().toLowerCase(); document.querySelectorAll('[data-lsearch]').forEach(el=>{ el.style.display=!t||el.getAttribute('data-lsearch').includes(t)?'':'none'; }); }
+function setLeadSetting(k, v){
+  if(!isAdmin()) return;
+  STATE.leadSettings=Object.assign({}, LEAD_DEFAULTS, STATE.leadSettings||{});
+  if(k==='workDays'){ const d=Number(v), s=new Set(STATE.leadSettings.workDays||[]); s.has(d)?s.delete(d):s.add(d); STATE.leadSettings.workDays=[...s].sort(); }
+  else if(['slaMinutes','quietDays','stuckDays'].includes(k)) STATE.leadSettings[k]=Math.max(1, parseInt(v,10)||LEAD_DEFAULTS[k]);
+  else STATE.leadSettings[k]=v;
+  saveBiz('leadSettings'); logAudit(null,'إعدادات العملاء المحتملين', k+': '+(k==='workDays'?STATE.leadSettings.workDays.join(','):v)); render();
+}
+/* demo / quick check: a sample lead exactly as one from Meta would look */
+function demoSampleLead(){
+  const names=[['أحمد العتيبي','مطعم ورق عنب','مطاعم'],['نورة الصباح','بوتيك نورة','أزياء'],['عبدالله الكندري','عيادة سمايل','طب وتجميل']];
+  const [n,c,ind]=names[Math.floor(Math.random()*names.length)];
+  const l={id:uid('ld_t'), test:true, name:n+' (تجريبي)', company:c, phone:'9655'+String(Math.floor(1000000+Math.random()*8999999)), email:'', instagram:'https://instagram.com/gorillas_test_'+Math.floor(100+Math.random()*900), industry:ind, service:'إدارة إعلانات', startWhen:'فوراً', answers:{'كم فرع عندك؟':'2'},
+    source:'إعلان ممول للوكالة (Meta / Google)', sourceDetail:{channel:'Meta Lead Ads', campaign:'PROSPECTING | LEADS | ABO', ad:'تجربة', form:'فورم تجريبي'}, stage:LEAD_STAGES[0], value:'', score:50, date:today(), createdAt:nowIso(),
+    history:[{stage:LEAD_STAGES[0], at:nowIso()}], touches:[], activities:[], missed:[], qual:{}, notes:'', nextStep:'أول تواصل — اتصال أو واتساب'};
+  l.priority=leadPriorityOf(l); l.ownerId=pickLeadOwner(); l.assignedBy=leadCfg().assignMode; l.assignedAt=nowIso(); l.slaDue=leadSlaDue(Date.now()); l.nextFollowUp=l.slaDue.slice(0,10);
+  STATE.leads.unshift(l); saveLeads(); showToast('📥 وصل عميل تجريبي'+(l.ownerId?' — مسند لـ '+memberName(l.ownerId):'')); render();
+}
 
 /* ============== complaints ============== */
 function addComplaint(clientId){
@@ -3516,7 +3744,7 @@ function navModel(){
     {group:'الرئيسية', items:[
       {key:'ceo', label:'لوحة المدير التنفيذي'}, {key:'mywork', label:'مساحتي اليوم'}, {key:'command', label:'مركز القيادة'}]},
     {group:'العمل اليومي', items:[
-      {key:'sales', label:'المبيعات (CRM)'}, {key:'clients', label: can('seeAllClients')?'العملاء ومساحات العمل':'عملائي'},
+      {key:'sales', label:'المبيعات (CRM)', badge:(STATE.leads||[]).filter(l=>LEAD_OPEN(l.stage) && (canAssignLeads()||l.ownerId===STATE.currentMemberId) && (leadWaiting(l) || (l.nextFollowUp && l.nextFollowUp<=today()))).length}, {key:'clients', label: can('seeAllClients')?'العملاء ومساحات العمل':'عملائي'},
       {key:'approvals', label:'مركز الموافقات'}, {key:'alerts', label:'التنبيهات', badge:unread+openEsc},
       {key:'bookings', label:'التصوير والاجتماعات'}, {key:'complaints', label:'آراء العملاء'}]},
     {group:'الإدارة', items:[
@@ -3577,7 +3805,7 @@ function renderOverview(){
 
 function renderNotifications(nested){
   const visIds = visibleClients().map(c=>c.id);
-  const sorted = [...STATE.notifications].filter(n=>isExec() || (n.target===myDept() && (!n.clientId || visIds.includes(n.clientId)))).sort((a,b)=>b.date.localeCompare(a.date));
+  const sorted = [...STATE.notifications].filter(n=>isExec() || (n.target===myDept() && (!n.memberId || n.memberId===STATE.currentMemberId) && (!n.clientId || visIds.includes(n.clientId)))).sort((a,b)=>b.date.localeCompare(a.date));
   return `
   ${nested?'':`<div class="page-head"><div><h2>الإشعارات</h2><div class="sub">كل إشعار انتقال مسؤولية بين الأقسام يظهر هنا فور اكتمال أي مرحلة. معاينة رسالة واتساب فقط — الإرسال الفعلي يحتاج ربط WhatsApp Business API حقيقي.</div></div></div>`}
   ${sorted.length===0?`<div class="empty">لا توجد إشعارات بعد</div>`:sorted.map(n=>{
@@ -3607,32 +3835,173 @@ function salesDiscountBlock(){
   ${mine.length?`<div class="card"><h3>طلبات الخصم التي قدمتها</h3>${mine.map(r=>{const c=STATE.clients.find(x=>x.id===r.clientId);return `<div style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px; flex-wrap:wrap; gap:6px;"><span><b>${c?esc(c.company):'—'}</b> — ${r.value}${r.type==='نسبة مئوية %'?'%':' '+BILLING.currency} · ${esc(r.occurrence)}${r.ceoNote?` <span style="color:var(--text-mute);">· ملاحظة CEO: ${esc(r.ceoNote)}</span>`:''}</span><span class="badge ${r.status==='Approved'?'client-visible':(r.status==='Rejected'?'risk':'internal')}">${r.status}</span></div>`;}).join('')}</div>`:''}
   <div class="card"><h3>حالة دفع العملاء</h3>${STATE.clients.length===0?`<div class="empty">لا يوجد عملاء</div>`:STATE.clients.map(c=>{const ps=clientPaymentState(c.id);const hasDisc=withDiscounts.some(x=>x.id===c.id);return `<div style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px; flex-wrap:wrap; gap:6px;"><span><b>${esc(c.company)}</b>${hasDisc?' <span class="badge internal">خصم معتمد</span>':''}${c.applyRenewalDiscount===false?' <span class="badge risk">2/5/30 معطّلة</span>':''}</span><span class="badge ${ps.status==='مدفوعة'?'client-visible':(ps.status==='متأخرة'?'risk':'internal')}">${ps.status}${ps.overdue?` (${ps.overdue} يوم)`:''}</span></div>`;}).join('')}</div>`;
 }
+/* ---- the sales dashboard ---- */
 function renderSales(){
-  checkLeadFollowups();
-  return `
-  <div class="page-head"><div><h2>المبيعات (Sales Pipeline)</h2><div class="sub">من Lead جديد إلى توقيع العقد</div></div></div>
-  ${renderSalesCapacityBanner()}
-  ${renderSalesKpiCard()}
-  ${renderSourcesCard()}
-  <div class="card"><h3>إضافة Lead جديد</h3>
-    <div class="form-grid">
-      <div class="field"><label>الاسم</label><input id="ld-name" placeholder="اسم المسؤول"/></div>
-      <div class="field"><label>الشركة</label><input id="ld-company" placeholder="اسم الشركة"/></div>
-      <div class="field"><label>المصدر</label><input id="ld-source" list="lead-sources" placeholder="اختر أو اكتب"/><datalist id="lead-sources">${LEAD_SOURCES.map(x=>`<option value="${x}">`).join('')}</datalist></div>
-      <div class="field"><label>القيمة المتوقعة (د.ك)</label><input id="ld-value" placeholder="300"/></div>
-    </div>
-    <button class="btn btn-sm" style="margin-top:8px;" onclick="addLead()">+ إضافة Lead</button>
+  checkLeadFollowups(); leadSlaSweep();
+  const isSales=myRole()==='sales' && !canAssignLeads();
+  if(STATE.leadScope===undefined) STATE.leadScope = isSales ? 'mine' : 'all';
+  const mineOnly = STATE.leadScope==='mine' && STATE.currentMemberId;
+  const L = STATE.leads.filter(l=>!mineOnly || l.ownerId===STATE.currentMemberId);
+  const open=L.filter(l=>LEAD_OPEN(l.stage)), waiting=open.filter(leadWaiting), late=waiting.filter(l=>l.slaDue && Date.parse(l.slaDue)<Date.now());
+  const due=open.filter(l=>!leadWaiting(l) && l.nextFollowUp && l.nextFollowUp<=today());
+  const unassigned=STATE.leads.filter(l=>LEAD_OPEN(l.stage) && !l.ownerId);
+  const wonM=L.filter(l=>l.stage==='تم البيع' && (l.wonAt||'').slice(0,7)===curMonth());
+  const createdM=L.filter(l=>(l.createdAt||'').slice(0,7)===curMonth() && l.firstContactAt);
+  const avgResp=createdM.length? Math.round(createdM.reduce((a,l)=>a+Math.max(0,(Date.parse(l.firstContactAt)-Date.parse(l.createdAt))/60000),0)/createdM.length) : null;
+  const tabs=[{key:'today', label:'🔥 اليوم', badge:(waiting.length+due.length)||''},{key:'board', label:'🗂️ المراحل'},{key:'all', label:'📋 الكل'},{key:'kpi', label:'🎯 الأداء والمصادر'}, isAdmin()&&{key:'setup', label:'🔌 الربط والتوزيع'}].filter(Boolean);
+  let cur=getSubTab('sales','today'); if(!tabs.some(t=>t.key===cur)){ cur='today'; STATE.subTab.sales='today'; }
+  const scope = STATE.currentMemberId && (isSales || leadSalesPeople().some(m=>m.id===STATE.currentMemberId)) ? `<div class="lead-scope"><button class="chip-btn ${STATE.leadScope==='mine'?'on':''}" onclick="leadScope('mine')">عملائي</button><button class="chip-btn ${STATE.leadScope!=='mine'?'on':''}" onclick="leadScope('all')">الكل</button></div>` : '';
+  const head=`<div class="page-head"><div><h2>المبيعات — العملاء المحتملين</h2><div class="sub">من الإعلان لحد إغلاق الصفقة: تواصل بسرعة، وكل عميل محتمل له خطوة جاية وتاريخ</div></div>${scope}</div>
+  <div class="grid-stats">${bizStat(waiting.length, 'بانتظار أول تواصل', late.length?'risk':'')}${bizStat(late.length, 'تعدّوا وقت الرد ('+leadCfg().slaMinutes+' د)', late.length?'risk':'ok')}${bizStat(due.length, 'متابعات اليوم أو فائتة', due.length?'warn':'')}${bizStat(open.length, 'مفتوحة')}${bizStat(wonM.length, 'صفقات هذا الشهر', wonM.length?'ok':'')}${bizStat(avgResp==null?'—':fmtMins(avgResp), 'متوسط سرعة أول تواصل')}</div>
+  ${canAssignLeads() && unassigned.length?`<div class="critical-box"><div class="critical-head">📥 ${unassigned.length} عميل محتمل بدون مسؤول — وزّعهم من بطاقاتهم</div></div>`:''}`;
+  let body='';
+  if(cur==='today') body=renderLeadsToday(L);
+  else if(cur==='board') body=renderLeadsBoard(L);
+  else if(cur==='all') body=renderLeadsAll(L);
+  else if(cur==='kpi') body=renderSalesCapacityBanner()+renderSalesKpiCard()+renderLeadsSpeedCard()+renderLeadsLossCard()+renderSourcesCard();
+  else if(cur==='setup') body=renderLeadsSetup();
+  return head+subTabsBar('sales', tabs)+body;
+}
+function leadNewForm(){
+  const team=activeTeam();
+  return `<div class="add-fold">${fold('nl-form','➕ إضافة عميل محتمل يدوياً (اتصال، إحالة، زيارة…)', `<div class="form-grid">
+    <div class="field"><label>الاسم *</label><input id="nl-name"/></div>
+    <div class="field"><label>اسم الشركة / النشاط</label><input id="nl-company"/></div>
+    <div class="field"><label>الرقم (واتساب)</label><input id="nl-phone" dir="ltr" inputmode="tel" placeholder="9xxxxxxx"/></div>
+    <div class="field"><label>حساب الانستقرام</label><input id="nl-ig" dir="ltr" placeholder="@account أو الرابط"/></div>
+    <div class="field"><label>مجال النشاط</label><input id="nl-industry" placeholder="مطعم، عيادة، متجر…"/></div>
+    <div class="field"><label>الخدمة المطلوبة</label><select id="nl-service"><option value="">—</option>${LEAD_SERVICES.map(x=>`<option>${x}</option>`).join('')}</select></div>
+    <div class="field"><label>متى يبي يبدأ</label><select id="nl-start"><option value="">—</option>${LEAD_STARTS.map(x=>`<option>${x}</option>`).join('')}</select></div>
+    <div class="field"><label>المصدر</label><select id="nl-source">${LEAD_SOURCES.map(x=>`<option>${esc(x)}</option>`).join('')}</select></div>
+    <div class="field"><label>القيمة المتوقعة (د.ك شهرياً)</label><input id="nl-value" type="number" inputmode="decimal"/></div>
+    <div class="field"><label>المسؤول</label><select id="nl-owner"><option value="__auto__">تلقائي — ${leadCfg().assignMode==='kpi'?'الأعلى KPI':(leadCfg().assignMode==='fixed'?memberName(leadCfg().fixedMember):'بدون (يدوي)')}</option>${canAssignLeads()?team.filter(m=>!m.loginDisabled).map(m=>`<option value="${m.id}">${esc(m.name)} — ${esc(deptLabel(m.role))}</option>`).join(''):(STATE.currentMemberId?`<option value="${STATE.currentMemberId}">أنا</option>`:'')}</select></div>
+    <div class="field" style="grid-column:1/-1;"><label>ملاحظات</label><textarea id="nl-notes" rows="2"></textarea></div></div>
+    <button class="btn" style="margin-top:10px;" onclick="addLead()">+ إضافة</button>`)}</div>`;
+}
+function renderLeadsToday(L){
+  const open=L.filter(l=>LEAD_OPEN(l.stage)), cfg=leadCfg();
+  const waiting=open.filter(leadWaiting).sort((a,b)=>String(a.slaDue||'').localeCompare(String(b.slaDue||'')) || String(a.priority).localeCompare(String(b.priority)));
+  const due=open.filter(l=>!leadWaiting(l) && l.nextFollowUp && l.nextFollowUp<=today()).sort((a,b)=>a.nextFollowUp.localeCompare(b.nextFollowUp)||String(a.priority).localeCompare(String(b.priority)));
+  const used=new Set(waiting.concat(due).map(l=>l.id));
+  const watch=open.filter(l=>!used.has(l.id) && (!l.nextFollowUp || daysSince(leadLastActivity(l))>=cfg.quietDays || daysSince(leadStageSince(l))>=cfg.stuckDays));
+  const sec=(t,arr,empty)=>`<div class="section-title">${t} <span class="count">${arr.length}</span></div>${arr.length?arr.map(l=>leadCard(l)).join(''):`<div class="empty" style="padding:14px;">${empty}</div>`}`;
+  return leadNewForm()
+    + sec('⏱ بانتظار أول تواصل — الأقدم أولاً', waiting, 'ما في أحد ينتظر ✅')
+    + sec('📞 متابعات اليوم والفائتة', due, 'ما في متابعات مستحقة اليوم')
+    + (watch.length? sec('👀 تحتاج انتباه (ساكت، علقان، أو بدون موعد)', watch, ''):'');
+}
+function renderLeadsBoard(L){
+  const stages=LEAD_STAGES.filter(s=>LEAD_OPEN(s));
+  const won=L.filter(l=>l.stage==='تم البيع' && (l.wonAt||'').slice(0,7)===curMonth()), lost=L.filter(l=>l.stage==='ضائع'), later=L.filter(l=>l.stage==='غير جاهز الآن');
+  return stages.map(s=>{ const arr=L.filter(l=>l.stage===s).sort((a,b)=>String(a.priority).localeCompare(String(b.priority))||String(a.nextFollowUp||'9').localeCompare(String(b.nextFollowUp||'9')));
+    const val=arr.reduce((a,l)=>a+(parseFloat(l.value)||0),0);
+    return `<div class="section-title">${esc(s)} <span class="count">${arr.length}</span>${val?`<span class="hint" style="margin:0 6px;">${kd(val)} شهرياً</span>`:''}</div><p class="hint" style="margin-top:-4px;">🎯 ${esc(STAGE_EXIT[s]||'')}</p>${arr.map(l=>leadCard(l)).join('')||'<div class="empty" style="padding:10px;">—</div>'}`; }).join('')
+  + `<div class="section-title">🎉 تم البيع هذا الشهر <span class="count">${won.length}</span></div>${won.map(l=>leadCard(l)).join('')}`
+  + (later.length?fold('ld-later', `⏸ غير جاهز الآن (${later.length})`, later.map(l=>leadCard(l)).join('')):'')
+  + (lost.length?fold('ld-lost', `✖ ضائع (${lost.length})`, lost.slice(0,60).map(l=>leadCard(l)).join('')):'');
+}
+function renderLeadsAll(L){
+  const f=STATE.leadFilter||{}, owners=[...new Set(STATE.leads.map(l=>l.ownerId).filter(Boolean))];
+  const list=L.filter(l=>(!f.stage || l.stage===f.stage) && (!f.owner || (f.owner==='__none__'? !l.ownerId : l.ownerId===f.owner)) && (!f.pri || l.priority===f.pri))
+    .sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||'')));
+  return leadNewForm()+`<div class="lead-filters">
+    <input type="search" placeholder="🔎 ابحث بالاسم أو الشركة أو الرقم أو الانستقرام" oninput="leadSearch(this.value)"/>
+    <select onchange="leadFilterSet('stage', this.value)"><option value="">كل المراحل</option>${LEAD_STAGES.map(s=>`<option ${f.stage===s?'selected':''}>${s}</option>`).join('')}</select>
+    <select onchange="leadFilterSet('pri', this.value)"><option value="">كل الأولويات</option>${['P0','P1','P2'].map(p=>`<option value="${p}" ${f.pri===p?'selected':''}>${LEAD_PRI[p].l}</option>`).join('')}</select>
+    ${canAssignLeads()?`<select onchange="leadFilterSet('owner', this.value)"><option value="">كل المسؤولين</option><option value="__none__" ${f.owner==='__none__'?'selected':''}>بدون مسؤول</option>${owners.map(o=>`<option value="${o}" ${f.owner===o?'selected':''}>${esc(memberName(o))}</option>`).join('')}</select>`:''}
+  </div><div class="section-title">النتيجة <span class="count">${list.length}</span></div>${list.length?list.slice(0,300).map(l=>leadCard(l)).join(''):'<div class="empty">ما في نتائج</div>'}`;
+}
+function leadCard(l){
+  const pri=LEAD_PRI[l.priority]||LEAD_PRI.P2, flags=leadFlags(l), open=LEAD_OPEN(l.stage), wa=leadWaNumber(l.phone);
+  const search=[l.name,l.company,l.phone,l.instagram,l.email].join(' ').toLowerCase();
+  const sum=`<span class="lead-sum"><span class="badge ${pri.c}">${pri.l}</span><b>${esc(l.name)}</b>${l.company?`<span class="lead-co">— ${esc(l.company)}</span>`:''}
+    <span class="lead-meta">${esc(l.stage)} · ${l.ownerId?esc(memberName(l.ownerId)):'<b style="color:var(--danger)">بدون مسؤول</b>'}${l.test?' · تجريبي':''}</span>
+    ${flags.map(x=>`<span class="badge ${x.c}">${esc(x.t)}</span>`).join('')}${!open&&l.stage==='تم البيع'?'<span class="badge client-visible">🎉 تم البيع</span>':''}</span>`;
+  return `<div data-lsearch="${esc(search)}">${fold('ld-'+l.id, sum, leadBody(l, wa, open))}</div>`;
+}
+function leadBody(l, wa, open){
+  const id=l.id, sd=l.sourceDetail||{}, q=l.qual||{}, acts=(l.activities||[]);
+  const ans=Object.entries(l.answers||{}).filter(([k,v])=>v);
+  const quick=`<div class="lead-actions">
+    ${wa?`<a class="btn btn-sm" href="tel:+${wa}">📞 اتصال</a><a class="btn btn-sm" href="https://wa.me/${wa}?text=${encodeURIComponent(leadWaText(l))}" target="_blank" rel="noopener">💬 واتساب${l.firstContactAt?'':' (أول رسالة جاهزة)'}</a>`:''}
+    ${l.instagram?`<a class="btn btn-sm btn-ghost" href="${esc(l.instagram)}" target="_blank" rel="noopener">📷 الانستقرام</a>`:''}
+    ${l.email?`<a class="btn btn-sm btn-ghost" href="mailto:${esc(l.email)}">✉️ إيميل</a>`:''}</div>`;
+  const info=`<div class="lead-grid">
+    <div><span>الرقم</span><b dir="ltr">${l.phone?'+'+esc(wa):'—'}</b></div>
+    <div><span>الانستقرام</span>${l.instagram?`<a href="${esc(l.instagram)}" target="_blank" rel="noopener" dir="ltr">${esc(l.instagram.replace('https://instagram.com/','@'))}</a>`:'<b>—</b>'}</div>
+    <div><span>مجال النشاط</span><b>${esc(l.industry||'—')}</b></div>
+    <div><span>الخدمة المطلوبة</span><b>${esc(l.service||'—')}</b></div>
+    <div><span>متى يبي يبدأ</span><b>${esc(l.startWhen||'—')}</b></div>
+    <div><span>وصل</span><b>${l.createdAt?kwDay(l.createdAt)+' '+kwClock(l.createdAt):esc(l.date||'—')}</b></div>
+    <div><span>المصدر</span><b>${esc(sd.channel||l.source||'—')}${sd.campaign?' · '+esc(sd.campaign):''}${sd.ad?' · '+esc(sd.ad):''}${sd.form?' · فورم: '+esc(sd.form):''}</b></div>
+    <div><span>أول تواصل</span><b>${l.firstContactAt?kwDay(l.firstContactAt)+' '+kwClock(l.firstContactAt)+(l.createdAt?' (بعد '+fmtMins((Date.parse(l.firstContactAt)-Date.parse(l.createdAt))/60000)+')':''):(l.slaDue?'قبل '+kwClock(l.slaDue)+' '+kwDay(l.slaDue):'—')}</b></div>
+    ${ans.map(([k,v])=>`<div><span>${esc(String(k).replace(/_/g,' ').replace(/[؟?]$/,''))}</span><b>${esc(v)}</b></div>`).join('')}
   </div>
-  <div class="section-title">قائمة الـ Leads <span class="count">${STATE.leads.length}</span></div>
-  ${STATE.leads.length===0 ? `<div class="empty">لا يوجد Leads بعد</div>` : STATE.leads.map(l=>`
-    <div class="member-row">
-      <div class="member-info"><div class="avatar">${l.name.charAt(0)}</div><div><div class="member-name">${esc(l.name)} — ${esc(l.company)}</div><div class="member-role">المسؤول: ${esc(memberName(l.ownerId))} · المصدر: ${esc(l.source)||'—'} · القيمة: ${esc(l.value)||'—'} د.ك · في المرحلة منذ ${fmtHours(hoursSince(((l.history||[]).slice(-1)[0]||{}).at||l.createdAt||nowIso()))}${LEAD_OPEN(l.stage)?` · المتابعة: <b style="color:${l.nextFollowUp&&l.nextFollowUp<today()?'var(--danger-ink)':'inherit'}">${l.nextFollowUp||'غير محددة ⚠️'}</b>`:''}${l.stage==='ضائع'&&l.lossReason?`<br/><span style="color:var(--danger);">سبب الخسارة: ${esc(l.lossReason)}</span>`:''}</div></div></div>
-      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-        ${LEAD_OPEN(l.stage)?`<input type="date" id="ld-next-${l.id}" value="${l.nextFollowUp&&l.nextFollowUp>today()?l.nextFollowUp:''}" title="موعد المتابعة القادمة" style="padding:6px; border-radius:8px; border:1.5px solid var(--line);"/><button class="btn btn-sm" onclick="touchLead('${l.id}')">✔ تواصلت</button>`:''}
-        <select onchange="setLeadStage('${l.id}', this.value)" style="padding:7px 9px; border-radius:8px; border:1.5px solid var(--line); font-size:12px;">${LEAD_STAGES.map(s=>`<option value="${s}" ${l.stage===s?'selected':''}>${s}</option>`).join('')}</select>
-        <button class="btn btn-sm btn-danger-ghost" onclick="removeLead('${l.id}')">حذف</button>
-      </div>
-    </div>`).join('')}`;
+  ${l.dupOf?`<div class="notice-box">👥 نفس الرقم أو الانستقرام موجود ${l.dupOf.kind==='client'?'عند <b>عميل حالي</b>':'في <b>عميل محتمل ثاني</b>'}: ${esc(l.dupOf.name)}${l.dupOf.ownerId?' — مع '+esc(memberName(l.dupOf.ownerId))+'. نسّقوا قبل التواصل.':''}</div>`:''}`;
+  const manage=`<div class="form-grid" style="margin-top:10px;">
+    <div class="field"><label>المرحلة</label><select onchange="setLeadStage('${id}', this.value)">${LEAD_STAGES.map(s=>`<option ${l.stage===s?'selected':''}>${s}</option>`).join('')}</select></div>
+    <div class="field"><label>الأولوية</label><select onchange="setLeadField('${id}','priority', this.value)">${Object.keys(LEAD_PRI).map(p=>`<option value="${p}" ${l.priority===p?'selected':''}>${LEAD_PRI[p].l} — ${LEAD_PRI[p].h}</option>`).join('')}</select></div>
+    <div class="field"><label>القيمة المتوقعة (د.ك شهرياً)</label><input type="number" inputmode="decimal" value="${esc(l.value||'')}" onchange="setLeadField('${id}','value', this.value)"/></div>
+    <div class="field"><label>المسؤول</label>${canAssignLeads()?`<select onchange="setLeadField('${id}','ownerId', this.value)"><option value="">— بدون —</option>${activeTeam().filter(m=>!m.loginDisabled).map(m=>`<option value="${m.id}" ${l.ownerId===m.id?'selected':''}>${esc(m.name)} — ${esc(deptLabel(m.role))}</option>`).join('')}</select>`:`<b style="padding:8px 0; display:block;">${esc(memberName(l.ownerId))}</b>`}</div>
+  </div>
+  ${open&&STAGE_EXIT[l.stage]?`<p class="hint">🎯 للانتقال للمرحلة التالية: ${esc(STAGE_EXIT[l.stage])}</p>`:''}
+  <div class="nc-group">التأهيل</div><div class="lead-qual">${LEAD_QUAL.map(([k,t])=>`<label class="qa-check"><input type="checkbox" ${q[k]?'checked':''} onchange="toggleLeadQual('${id}','${k}', this.checked)"/> ${t}</label>`).join('')}</div>`;
+  const loss = STATE.leadLossOpen===id ? `<div class="critical-box" style="margin-top:10px;"><div class="critical-head">✖ إغلاق كـ «ضائع» — السبب إلزامي</div>
+    <div class="form-grid"><div class="field"><label>السبب</label><select id="ll-cat-${id}"><option value="">— اختر —</option>${LOSS_CATS.map(x=>`<option>${x}</option>`).join('')}</select></div>
+    <div class="field"><label>وش صار بالضبط؟</label><input id="ll-why-${id}" placeholder="سطر واحد"/></div></div>
+    <div class="acct-actions"><button class="btn btn-sm btn-danger-ghost" onclick="confirmLeadLoss('${id}')">تأكيد الخسارة</button><button class="btn btn-sm btn-ghost" onclick="STATE.leadLossOpen=null; render()">إلغاء</button></div></div>` : '';
+  const objSel = `<select id="la-obj-${id}" onchange="document.getElementById('la-track-${id}').innerHTML=leadTrackHTML(this.value)"><option value="">— نوع الاعتراض —</option>${LEAD_OBJECTIONS.map(o=>`<option value="${o.k}">${o.l}</option>`).join('')}</select>`;
+  const log = open ? `<div class="nc-group">سجّل التواصل وحدد الخطوة الجاية</div><div class="form-grid">
+    <div class="field"><label>الطريقة</label><select id="la-type-${id}">${LEAD_ACT_TYPES.map(x=>`<option>${x}</option>`).join('')}</select></div>
+    <div class="field"><label>النتيجة</label><select id="la-out-${id}" onchange="document.getElementById('la-objw-${id}').style.display=this.value==='objection'?'':'none'">${LEAD_OUTCOMES.map(o=>`<option value="${o.k}">${o.l}</option>`).join('')}</select></div>
+    <div class="field" id="la-objw-${id}" style="display:none;"><label>الاعتراض</label>${objSel}</div>
+    <div class="field" style="grid-column:1/-1;"><label>وش صار؟</label><textarea id="la-note-${id}" rows="2" placeholder="مختصر: وش قال، وش يبي، وش اتفقتوا"></textarea></div>
+    <div class="field"><label>الخطوة الجاية</label><input id="la-step-${id}" value="${esc(l.nextStep||'')}" placeholder="مثال: إرسال العرض، مكالمة مع الشريك"/></div>
+    <div class="field"><label>موعد المتابعة *</label><input type="date" id="la-date-${id}" min="${today()}" value="${l.firstContactAt&&l.nextFollowUp&&l.nextFollowUp>today()?l.nextFollowUp:''}"/></div></div>
+    <div id="la-track-${id}"></div>
+    <button class="btn btn-sm" style="margin-top:8px;" onclick="logLeadActivity('${id}')">✔ سجّل</button>` : (l.stage==='تم البيع'?`<div class="gate-box" style="margin-top:10px;">🎉 تم البيع ${l.wonAt?kwDay(l.wonAt):''}${l.clientId?` — مضاف كعميل: <b>${esc((STATE.clients.find(c=>c.id===l.clientId)||{}).company||'')}</b>`:(can('manageClients')?` — <button class="btn btn-sm" onclick="leadToClient('${id}')">➕ أضفه كعميل الآن</button>`:' — بانتظار إضافته كعميل من الإدارة')}</div>`:(l.stage==='ضائع'?`<div class="notice-box">✖ ضائع: ${esc(l.lossCategory||'')} — ${esc(l.lossReason||'')}</div>`:''));
+  const notes=`<div class="field" style="margin-top:10px;"><label>ملاحظات</label><textarea rows="2" onchange="setLeadField('${id}','notes', this.value)">${esc(l.notes||'')}</textarea></div>`;
+  const timeline = (acts.length||(l.history||[]).length>1) ? `<div class="nc-group">السجل</div><div class="lead-tl">${acts.slice(0,30).map(a=>`<div><b>${kwDay(a.at)} ${kwClock(a.at)}</b> · ${esc(a.type)} · ${esc((LEAD_OUTCOMES.find(o=>o.k===a.outcome)||{}).l||a.outcome)}${a.objection?' · اعتراض: '+esc((LEAD_OBJECTIONS.find(o=>o.k===a.objection)||{}).l||''):''}${a.byName?' · '+esc(a.byName):''}${a.note?`<div class="lead-note">${esc(a.note)}</div>`:''}</div>`).join('')}
+    ${(l.history||[]).slice(1).reverse().slice(0,15).map(h=>`<div class="lead-st">↪ ${esc(h.stage)} — ${kwDay(h.at)}</div>`).join('')}</div>` : '';
+  return quick+info+manage+loss+log+notes+timeline+(canAssignLeads()?`<div style="margin-top:10px;"><button class="btn btn-sm btn-danger-ghost" onclick="removeLead('${id}')">حذف</button></div>`:'');
+}
+function leadTrackHTML(k){ const o=LEAD_OBJECTIONS.find(x=>x.k===k); if(!o) return '';
+  return `<div class="gate-box" style="margin-top:8px;"><b>💡 كيف ترد على «${esc(o.l)}»</b><p style="margin:6px 0;">${esc(o.track)}</p><p class="hint" style="margin:0;">🚫 ${esc(o.dont)}</p></div>`; }
+function renderLeadsSpeedCard(){
+  const ppl=leadSalesPeople(); if(!ppl.length) return '';
+  const rows=ppl.map(m=>{ const mine=STATE.leads.filter(l=>l.ownerId===m.id && (l.createdAt||'').slice(0,7)===curMonth());
+    const touched=mine.filter(l=>l.firstContactAt), inSla=touched.filter(l=>!l.slaDue || l.firstContactAt<=l.slaDue);
+    const avg=touched.length? Math.round(touched.reduce((a,l)=>a+Math.max(0,(Date.parse(l.firstContactAt)-Date.parse(l.createdAt))/60000),0)/touched.length):null;
+    return `<tr><td>${esc(m.name)}</td><td>${mine.length}</td><td>${avg==null?'—':fmtMins(avg)}</td><td>${touched.length?Math.round(inSla.length/touched.length*100)+'%':'—'}</td><td>${mine.filter(leadWaiting).length}</td></tr>`; });
+  return `<div class="card"><h3>⏱ سرعة الرد هذا الشهر</h3>${bizTable(['الموظف','وصلوا','متوسط أول تواصل','ضمن وقت الرد','ينتظرون الآن'], rows)}<p class="hint">العميل المحتمل الساخن يتواصل مع غيرنا بنفس الوقت — أول من يرد غالباً يكسب.</p></div>`;
+}
+function renderLeadsLossCard(){
+  const lost=STATE.leads.filter(l=>l.stage==='ضائع'), won=STATE.leads.filter(l=>l.stage==='تم البيع');
+  if(!lost.length && !won.length) return '';
+  const by={}; lost.forEach(l=>{ const k=l.lossCategory||'غير محدد'; by[k]=(by[k]||0)+1; });
+  const obj={}; STATE.leads.forEach(l=>(l.activities||[]).forEach(a=>{ if(a.objection) obj[a.objection]=(obj[a.objection]||0)+1; }));
+  return `<div class="card"><h3>📉 ليش نخسر؟ وش نسمع من العملاء؟</h3><p class="hint" style="margin-top:0;">ربحنا ${won.length} وخسرنا ${lost.length}${won.length+lost.length?' — نسبة الإغلاق '+Math.round(won.length/(won.length+lost.length)*100)+'%':''}</p>
+    ${Object.keys(by).length?bizTable(['سبب الخسارة','العدد'], Object.entries(by).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<tr><td>${esc(k)}</td><td>${v}</td></tr>`)):''}
+    ${Object.keys(obj).length?bizTable(['الاعتراض','تكرر'], Object.entries(obj).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<tr><td>${esc((LEAD_OBJECTIONS.find(o=>o.k===k)||{}).l||k)}</td><td>${v}</td></tr>`)):''}</div>`;
+}
+function renderLeadsSetup(){
+  if(!isAdmin()) return `<div class="empty"><div class="big">🔒</div>الربط والتوزيع لأدمن النظام فقط.</div>`;
+  const c=leadCfg(), DAYS=['الأحد','الإثنين','الثلاثاء','الأربعاء','الخميس','الجمعة','السبت'];
+  const live=window.AGENCY_LIVE && window.renderLeadIntegration;
+  return `<div class="card"><h3>⚙️ توزيع العملاء المحتملين ووقت الرد</h3><div class="form-grid">
+      <div class="field"><label>العميل المحتمل الجديد يروح لـ</label><select onchange="setLeadSetting('assignMode', this.value)">
+        <option value="kpi" ${c.assignMode==='kpi'?'selected':''}>موظف المبيعات الأعلى KPI هذا الشهر</option>
+        <option value="fixed" ${c.assignMode==='fixed'?'selected':''}>شخص ثابت</option>
+        <option value="manual" ${c.assignMode==='manual'?'selected':''}>بدون — أوزّعهم يدوي</option></select></div>
+      ${c.assignMode==='fixed'?`<div class="field"><label>الشخص</label><select onchange="setLeadSetting('fixedMember', this.value)"><option value="">— اختر —</option>${activeTeam().filter(m=>!m.loginDisabled).map(m=>`<option value="${m.id}" ${c.fixedMember===m.id?'selected':''}>${esc(m.name)}</option>`).join('')}</select></div>`:''}
+      <div class="field"><label>وقت أول تواصل (دقيقة)</label><input type="number" min="1" value="${c.slaMinutes}" onchange="setLeadSetting('slaMinutes', this.value)"/></div>
+      <div class="field"><label>بداية الدوام</label><input type="time" value="${c.workStart}" onchange="setLeadSetting('workStart', this.value)"/></div>
+      <div class="field"><label>نهاية الدوام</label><input type="time" value="${c.workEnd}" onchange="setLeadSetting('workEnd', this.value)"/></div>
+      <div class="field"><label>«ساكت» بعد (يوم بدون تواصل)</label><input type="number" min="1" value="${c.quietDays}" onchange="setLeadSetting('quietDays', this.value)"/></div>
+      <div class="field"><label>«علقان» بعد (يوم بنفس المرحلة)</label><input type="number" min="1" value="${c.stuckDays}" onchange="setLeadSetting('stuckDays', this.value)"/></div></div>
+    <div class="nc-group">أيام الدوام</div><div class="lead-qual">${DAYS.map((d,i)=>`<label class="qa-check"><input type="checkbox" ${c.workDays.includes(i)?'checked':''} onchange="setLeadSetting('workDays', ${i})"/> ${d}</label>`).join('')}</div>
+    <p class="hint">العميل المحتمل اللي يوصل بعد الدوام أو بيوم عطلة، وقت الرد يبدأ من أول الدوام الجاي. ${c.assignMode==='kpi'?'«الأعلى KPI» = نفس KPI المبيعات اللي يحدد المكافأة؛ عند التعادل: KPI الشهر الماضي ثم الأقل انشغالاً. موظف المبيعات الموقوف أو في إجازة ما ينعطى.':''}</p></div>
+  ${live? window.renderLeadIntegration() : `<div class="card"><h3>🔌 ربط إعلانات ميتا وGoogle Sheets</h3><p class="hint" style="margin-top:0;">الربط الحقيقي يشتغل في النسخة الحية (portal.gorillasagency.com). هنا تقدر تجرب شكل وصول العميل المحتمل:</p><button class="btn btn-sm" onclick="demoSampleLead()">📤 إرسال عميل محتمل تجريبي</button></div>`}`;
 }
 
 function renderTeamProfitabilityGuarded(){ return can('seeEmployeeProfit') ? renderTeamProfitability() : `<div class="empty"><div class="big">🔒</div>ربحية الموظفين متاحة للأدمن فقط.</div>`; }
@@ -7099,7 +7468,7 @@ function checkLeadFollowups(){
   STATE.leads.forEach(l=>{ if(!LEAD_OPEN(l.stage) || !l.nextFollowUp || l.nextFollowUp>=today()) return;
     l.missed=l.missed||[]; if(l.missed.includes(l.nextFollowUp)) return;
     l.missed.push(l.nextFollowUp); dirty=true;
-    pushNotification(null, ['sales'], `⏰ فاتت متابعة ${l.name} (${l.company}) المقررة ${l.nextFollowUp} — تواصل اليوم وحدد موعداً جديداً.`);
+    pushNotification(null, ['sales'], `⏰ فاتت متابعة ${l.name}${l.company?' ('+l.company+')':''} المقررة ${l.nextFollowUp} — تواصل اليوم وحدد موعداً جديداً.`, l.ownerId);
   });
   if(dirty) saveLeads();
 }
@@ -7415,7 +7784,7 @@ function render(){
 
 
 /* === expose handlers globally (preview sandboxes may wrap this script in a scope) === */
-try{ Object.assign(window, {appStore, makeAppStore, isAdmin, can, permOn, myNav, myHome, myPermOverrides, nextPerms, permChangedCount, permEditorHTML, adminOnlyCardHTML, credBoxHTML, copyCredMsg, makeMember, jobOpts, genTempPass, renderUsersDemo, demoUserCard, demoCreateUser, demoSetPerm, demoResetPerms, demoToggleLogin, renderMyPermsCard, renderNotifSettings, canEditTemplates, isDigital, clientTeamDepts, digitalSupervisionRows, ncRoles, rhythmOwnerRole, waLink, openWhatsApp, pulseDraft, sendPulse, saveExtras, extraLate, extraClientDate, extraInvoice, canManageExtras, addExtra, syncExtraInvoices, activateExtra, confirmExtraPayment, markExtraDone, cancelExtra, extrasTick, extraRow, renderClientExtras, renderMyExtras, renderPortalExtras, renderFinanceExtras, PACKAGE_KEYS, pkgPriceLabel, invDueText, bundleOf, bundleNote, notifyOnce, buildClient, addClientQuick, serviceTypeOf, activeOffers, offerTotals, clientMonthlyPrice, clientMonthlyValue, offerUntilText, createOfferBundle, ncDraft, ncSet, ncPackage, ncAutoTeam, ncService, ncServiceDetail, ncTeam, ncLead, ncReset, ncPricing, ncSummaryHTML, ncRefreshSummary, renderNewClientForm, renderContractCard, toggleClientSvc, setClientSvcDetail, setClientField, setSalesOwner, setContractRenew, setContractPrice, setOfferExtra, renderOffersAdmin, setOffer, renderCommissions, renderSourcesCard, fold, svgIcon, navModel, navLabel, toggleNav, initials, showToast, tidyChrome, multLegend, addBooking, addClient, addClientFile, addComment, addComplaint, addContentIdea, addFeedback, addFile, addFolder, addLead, addMember, addMetric, addNote, addPost, addTask, addTemplate, aiNextStep, analyzeCampaignRows, applyCeoDiscount, approveFile, approveReport, assignMember, autoDetectMapping, autoGenerateInvoices, barChartSVG, bookingDetailHTML, buildRecommendations, buildSystemPrompt, calShift, cancelInvoice, capacityBucket, changeAccountManager, changeFeedbackCategory, checklistComplete, clamp100, clientAvgNps, clientAvgStars, clientExpectedDates, clientFolders, clientPaymentState, clientTimeCost, clientTotalMinutes, closeClientPanel, completeBookingGate, completeClientApproval, completeFileGate, completeManagerApproval, completeManualGate, completeStage, computeHealth, confirmShootAppointment, confirmShootDone, convertCommentToTask, copyTemplate, currentKpiMonth, currentStage, cyclePostStatus, daysSince, daysSinceDue, decideDiscountRequest, deptLabel, discountTier, esc, feedbackCatLabel, first48Complete, fmtHours, fmtMinutes, folderPath, genCode, getMyPrefs, getStageSla, getSubTab, goLoginTab, handleCampaignUpload, healthBucket, healthScore, hoursSince, invoiceAmounts, isClientDelayReason, kpiBand, leaderboard, linkFileToStage, loadAll, logAudit, logKpi, logout, managerRevisionAction, markInvoicePaid, markNotifRead, memberClients, memberKpiBreakdown, memberKpiScore, memberName, memberProfitability, memberRevisionBreakdown, memberTotalMinutes, mergeDuplicateMembers, missingRequirements, monthStart, moveFile, normHeader, notifyClientOfDelay, nowIso, npsBand, numify, openClient, overdueHours, pauseTaskTimer, pauseTimeline, pipelineHTML, pkgPrice, printCampaignReport, promiseSheetEmpty, pushNotification, remapCampaignField, removeBooking, removeCampaignReport, removeClient, removeClientFile, removeComplaint, removeContentIdea, removeFeedback, removeFile, removeFolder, removeLead, removeMember, removeMetric, removePost, removeTask, removeTemplate, renameFile, renameFolder, render, renderAdmin, renderAdminSidebar, renderAlerts, renderApprovals, renderAuditTrail, renderBookingTab, renderBookings, renderCashFlow, renderChatTab, renderClientDetailPanel, renderClientPortal, renderClients, renderCommandCenter, renderCommentsTab, renderComplaints, renderContentBank, renderEscalations, renderFilesTab, renderFinance, renderFolderTree, renderHealthTab, renderKpi, renderLibrary, renderLogin, renderMetricsTab, renderNotifications, renderOnboardingTab, renderOpsReport, renderOverview, renderPackagesRef, renderPostsTab, renderProfitability, renderQuality, renderReportsHub, renderSOP, renderSales, renderSettings, renderTasksTab, renderTeam, renderTeamProfitability, renderTemplates, renderWorkflowTab, renderWorkload, requestClientRevision, requestReportRevision, resolveEscalation, resumeTimeline, revisionCauseLabel, roleLabelOrClient, runEscalationChecks, runPaymentChecks, salesDiscountBlock, saveAudit, saveBookings, saveCampaignNotes, saveCampaignReports, saveChats, saveClients, saveComments, saveCompensation, saveComplaints, saveContentBank, saveContentPlan, saveDelayNote, saveDiscounts, saveEscalations, saveFeedbackFields, saveFiles, saveHealthNote, saveInvoices, saveKpi, saveLeads, saveMetrics, saveNotifPrefs, saveNotifications, saveOnboarding, savePosts, savePromiseSheet, saveShootNote, saveTeam, saveTemplates, seedBookings, seedClients, seedLeads, seedTeam, selectBooking, sendChatMessage, setActiveCommentStage, setAdminTab, setBackup, setBkFilter, setBookingStatus, setClientAdBudget, setClientDeptTab, setClientExtraCosts, setClientPackage, setClientRevenue, setClientTab, setEscalationStatus, setFileVersion, setInvoiceAmount, setInvoiceLateReason, setInvoiceReceipt, setLeadStage, setMemberField, setMemberLoad, setMemberRate, setPhotographerLimit, setPortalTab, setSubTab, setTaskStatus, showPauseBox, skipStageRating, stageBaseline, stageColorAt, startNewMonthCycle, startTaskTimer, statusLabel, subTabsBar, submitClientComplaint, submitDiscountRequest, submitNps, submitStageRating, suggestFileName, suggestedCompensation, taskTotalMinutes, today, toggleChecklistItem, toggleClientAi, toggleFirst48, toggleFolder, togglePaymentHold, togglePrefChannel, togglePrefType, toggleRenewalDiscount, toggleVip, tryAdminLogin, tryClientLogin, onLoginRoleChange, can, myRole, myDept, isExec, visibleClients, myOpenStages, myTasks, myBookings, myWorkStats, quickActionsFor, renderMyWork, renderMyWorkRouter, renderPhotographerWS, renderDesignerWS, renderVideoEditorWS, renderMediaBuyerWS, renderCeoDashboard, renderTeamProfitabilityGuarded, saveShootBrief, shootBriefEmpty, uid, updateCampaignRec, updateCompensation, updateComplaint, updateTemplate, useSuggestion, validFileName, stageDone, canActOnStage, lockedGateHTML, addSchedPost, removeSchedPost, requestPause, decidePause, a11yLabelPass, fin, saveBiz, curMonth, monthAdd, monthsBack, quarterOf, quarterMonths, kd, pct, doneAt, pkgPieces, pkgReels, isFreelancer, memberSalary, memberMonthHours, memberHourCost, activeTeam, freelancerLines, expensesFor, clientRevenue, clientLaborCost, clientEconomics, pnl, budgetFor, varianceRows, breakEven, packageEconomics, unitMetrics, cashForecast, closeChecklist, closeMonth, addExpense, decideExpense, stopExpense, markFreelancerPaid, setFin, subscriptionsDue, workingDays, leaveDaysInMonth, onLeave, memberAvailHours, memberDemandHours, memberUtil, deptUtil, recordCapacity, hiringSignals, capacityHeadroom, suggestAssignee, applySuggestedAssignment, bottleneckReport, renewalRadar, addAccessGrant, revokeAccessGrant, autoRisks, addRisk, updateRisk, leaveBalance, requestLeave, decideLeave, kpiQuarterAvg, bonusMultiplier, quarterFinance, bonusPlan, approveBonus, saveCheckin, saveReview, toggleOnboard, offboardMember, submitSurvey, enps, saveMemberFile, openJob, addCandidate, moveCandidate, weeklyKey, weeklyReportTick, bizStat, bizTable, utilBadge, bizLeaderBanner, renderPnlCenter, memberEconomics, renderPeopleEconomics, renderOpsCenter, weeklyReportData, renderWeeklyReport, printWeeklyReport, renderHrCenter, renderMyHrPanel, renderSalesCapacityBanner, G, canGrowth, latestReports, pctDelta, deltaTxt, isAwarenessName, primaryResults, nameTokens, accountNameCheck, accountOwner, addLinkedAccount, markAccountLinked, removeLinkedAccount, setGrowth, clientReadiness, clientAudit, auditTask, windowMetrics, dayShift, addCampaignChange, recordChangeAfter, changeVerdict, reverseChange, changeForm, changeRow, changeReview, renderChangeReview, saveOutcomes, reportData, plainCommentary, saveReportNotes, reportGateProblem, renderPlainReport, renderPortalResults, waitingOnUs, renderWaiting, renderGrowthTab, renderAuditBoard, bonusTier, memberActivity, kpiQuarterDetail, memberBonusTarget, memberBonus, renderMyBonusCard, renderBonusAdmin, adsRhythmOn, adsOnly, AD, isWorkDay, weekStart, nowHourKw, rhythmOwner, setClientService, workDaysBack, dailyDone, weekChanges, rhythmStatus, rhythmCompliance, lastActivity, saveDailyCheck, saveNoChangeDecision, weeklyUpdateDraft, sendWeeklyUpdate, adsRhythmTick, rhythmStrip, dailyForm, renderAdsRhythmTab, renderAdsTimeline, renderPortalAdsActivity, renderMyAdsToday, renderAdsBoard, salesTargetFor, leadFirstTouch, salesKpi, checkLeadFollowups, touchLead, renderSalesKpiCard, setSalesTarget}); }catch(e){ console.warn('export failed', e); }
+try{ Object.assign(window, {appStore, makeAppStore, isAdmin, can, permOn, myNav, myHome, myPermOverrides, nextPerms, permChangedCount, permEditorHTML, adminOnlyCardHTML, credBoxHTML, copyCredMsg, makeMember, jobOpts, genTempPass, renderUsersDemo, demoUserCard, demoCreateUser, demoSetPerm, demoResetPerms, demoToggleLogin, renderMyPermsCard, renderNotifSettings, canEditTemplates, isDigital, clientTeamDepts, digitalSupervisionRows, ncRoles, rhythmOwnerRole, waLink, openWhatsApp, pulseDraft, sendPulse, saveExtras, extraLate, extraClientDate, extraInvoice, canManageExtras, addExtra, syncExtraInvoices, activateExtra, confirmExtraPayment, markExtraDone, cancelExtra, extrasTick, extraRow, renderClientExtras, renderMyExtras, renderPortalExtras, renderFinanceExtras, PACKAGE_KEYS, pkgPriceLabel, invDueText, bundleOf, bundleNote, notifyOnce, buildClient, addClientQuick, serviceTypeOf, activeOffers, offerTotals, clientMonthlyPrice, clientMonthlyValue, offerUntilText, createOfferBundle, ncDraft, ncSet, ncPackage, ncAutoTeam, ncService, ncServiceDetail, ncTeam, ncLead, ncReset, ncPricing, ncSummaryHTML, ncRefreshSummary, renderNewClientForm, renderContractCard, toggleClientSvc, setClientSvcDetail, setClientField, setSalesOwner, setContractRenew, setContractPrice, setOfferExtra, renderOffersAdmin, setOffer, renderCommissions, renderSourcesCard, fold, svgIcon, navModel, navLabel, toggleNav, initials, showToast, tidyChrome, multLegend, addBooking, addClient, addClientFile, addComment, addComplaint, addContentIdea, addFeedback, addFile, addFolder, addLead, addMember, addMetric, addNote, addPost, addTask, addTemplate, aiNextStep, analyzeCampaignRows, applyCeoDiscount, approveFile, approveReport, assignMember, autoDetectMapping, autoGenerateInvoices, barChartSVG, bookingDetailHTML, buildRecommendations, buildSystemPrompt, calShift, cancelInvoice, capacityBucket, changeAccountManager, changeFeedbackCategory, checklistComplete, clamp100, clientAvgNps, clientAvgStars, clientExpectedDates, clientFolders, clientPaymentState, clientTimeCost, clientTotalMinutes, closeClientPanel, completeBookingGate, completeClientApproval, completeFileGate, completeManagerApproval, completeManualGate, completeStage, computeHealth, confirmShootAppointment, confirmShootDone, convertCommentToTask, copyTemplate, currentKpiMonth, currentStage, cyclePostStatus, daysSince, daysSinceDue, decideDiscountRequest, deptLabel, discountTier, esc, feedbackCatLabel, first48Complete, fmtHours, fmtMinutes, folderPath, genCode, getMyPrefs, getStageSla, getSubTab, goLoginTab, handleCampaignUpload, healthBucket, healthScore, hoursSince, invoiceAmounts, isClientDelayReason, kpiBand, leaderboard, linkFileToStage, loadAll, logAudit, logKpi, logout, managerRevisionAction, markInvoicePaid, markNotifRead, memberClients, memberKpiBreakdown, memberKpiScore, memberName, memberProfitability, memberRevisionBreakdown, memberTotalMinutes, mergeDuplicateMembers, missingRequirements, monthStart, moveFile, normHeader, notifyClientOfDelay, nowIso, npsBand, numify, openClient, overdueHours, pauseTaskTimer, pauseTimeline, pipelineHTML, pkgPrice, printCampaignReport, promiseSheetEmpty, pushNotification, remapCampaignField, removeBooking, removeCampaignReport, removeClient, removeClientFile, removeComplaint, removeContentIdea, removeFeedback, removeFile, removeFolder, removeLead, removeMember, removeMetric, removePost, removeTask, removeTemplate, renameFile, renameFolder, render, renderAdmin, renderAdminSidebar, renderAlerts, renderApprovals, renderAuditTrail, renderBookingTab, renderBookings, renderCashFlow, renderChatTab, renderClientDetailPanel, renderClientPortal, renderClients, renderCommandCenter, renderCommentsTab, renderComplaints, renderContentBank, renderEscalations, renderFilesTab, renderFinance, renderFolderTree, renderHealthTab, renderKpi, renderLibrary, renderLogin, renderMetricsTab, renderNotifications, renderOnboardingTab, renderOpsReport, renderOverview, renderPackagesRef, renderPostsTab, renderProfitability, renderQuality, renderReportsHub, renderSOP, renderSales, renderSettings, renderTasksTab, renderTeam, renderTeamProfitability, renderTemplates, renderWorkflowTab, renderWorkload, requestClientRevision, requestReportRevision, resolveEscalation, resumeTimeline, revisionCauseLabel, roleLabelOrClient, runEscalationChecks, runPaymentChecks, salesDiscountBlock, saveAudit, saveBookings, saveCampaignNotes, saveCampaignReports, saveChats, saveClients, saveComments, saveCompensation, saveComplaints, saveContentBank, saveContentPlan, saveDelayNote, saveDiscounts, saveEscalations, saveFeedbackFields, saveFiles, saveHealthNote, saveInvoices, saveKpi, saveLeads, saveMetrics, saveNotifPrefs, saveNotifications, saveOnboarding, savePosts, savePromiseSheet, saveShootNote, saveTeam, saveTemplates, seedBookings, seedClients, seedLeads, seedTeam, selectBooking, sendChatMessage, setActiveCommentStage, setAdminTab, setBackup, setBkFilter, setBookingStatus, setClientAdBudget, setClientDeptTab, setClientExtraCosts, setClientPackage, setClientRevenue, setClientTab, setEscalationStatus, setFileVersion, setInvoiceAmount, setInvoiceLateReason, setInvoiceReceipt, setLeadStage, setMemberField, setMemberLoad, setMemberRate, setPhotographerLimit, setPortalTab, setSubTab, setTaskStatus, showPauseBox, skipStageRating, stageBaseline, stageColorAt, startNewMonthCycle, startTaskTimer, statusLabel, subTabsBar, submitClientComplaint, submitDiscountRequest, submitNps, submitStageRating, suggestFileName, suggestedCompensation, taskTotalMinutes, today, toggleChecklistItem, toggleClientAi, toggleFirst48, toggleFolder, togglePaymentHold, togglePrefChannel, togglePrefType, toggleRenewalDiscount, toggleVip, tryAdminLogin, tryClientLogin, onLoginRoleChange, can, myRole, myDept, isExec, visibleClients, myOpenStages, myTasks, myBookings, myWorkStats, quickActionsFor, renderMyWork, renderMyWorkRouter, renderPhotographerWS, renderDesignerWS, renderVideoEditorWS, renderMediaBuyerWS, renderCeoDashboard, renderTeamProfitabilityGuarded, saveShootBrief, shootBriefEmpty, uid, updateCampaignRec, updateCompensation, updateComplaint, updateTemplate, useSuggestion, validFileName, stageDone, canActOnStage, lockedGateHTML, addSchedPost, removeSchedPost, requestPause, decidePause, a11yLabelPass, fin, saveBiz, curMonth, monthAdd, monthsBack, quarterOf, quarterMonths, kd, pct, doneAt, pkgPieces, pkgReels, isFreelancer, memberSalary, memberMonthHours, memberHourCost, activeTeam, freelancerLines, expensesFor, clientRevenue, clientLaborCost, clientEconomics, pnl, budgetFor, varianceRows, breakEven, packageEconomics, unitMetrics, cashForecast, closeChecklist, closeMonth, addExpense, decideExpense, stopExpense, markFreelancerPaid, setFin, subscriptionsDue, workingDays, leaveDaysInMonth, onLeave, memberAvailHours, memberDemandHours, memberUtil, deptUtil, recordCapacity, hiringSignals, capacityHeadroom, suggestAssignee, applySuggestedAssignment, bottleneckReport, renewalRadar, addAccessGrant, revokeAccessGrant, autoRisks, addRisk, updateRisk, leaveBalance, requestLeave, decideLeave, kpiQuarterAvg, bonusMultiplier, quarterFinance, bonusPlan, approveBonus, saveCheckin, saveReview, toggleOnboard, offboardMember, submitSurvey, enps, saveMemberFile, openJob, addCandidate, moveCandidate, weeklyKey, weeklyReportTick, bizStat, bizTable, utilBadge, bizLeaderBanner, renderPnlCenter, memberEconomics, renderPeopleEconomics, renderOpsCenter, weeklyReportData, renderWeeklyReport, printWeeklyReport, renderHrCenter, renderMyHrPanel, renderSalesCapacityBanner, G, canGrowth, latestReports, pctDelta, deltaTxt, isAwarenessName, primaryResults, nameTokens, accountNameCheck, accountOwner, addLinkedAccount, markAccountLinked, removeLinkedAccount, setGrowth, clientReadiness, clientAudit, auditTask, windowMetrics, dayShift, addCampaignChange, recordChangeAfter, changeVerdict, reverseChange, changeForm, changeRow, changeReview, renderChangeReview, saveOutcomes, reportData, plainCommentary, saveReportNotes, reportGateProblem, renderPlainReport, renderPortalResults, waitingOnUs, renderWaiting, renderGrowthTab, renderAuditBoard, bonusTier, memberActivity, kpiQuarterDetail, memberBonusTarget, memberBonus, renderMyBonusCard, renderBonusAdmin, adsRhythmOn, adsOnly, AD, isWorkDay, weekStart, nowHourKw, rhythmOwner, setClientService, workDaysBack, dailyDone, weekChanges, rhythmStatus, rhythmCompliance, lastActivity, saveDailyCheck, saveNoChangeDecision, weeklyUpdateDraft, sendWeeklyUpdate, adsRhythmTick, rhythmStrip, dailyForm, renderAdsRhythmTab, renderAdsTimeline, renderPortalAdsActivity, renderMyAdsToday, renderAdsBoard, salesTargetFor, leadFirstTouch, salesKpi, checkLeadFollowups, touchLead, renderSalesKpiCard, setSalesTarget, LEAD_DEFAULTS, leadCfg, LEAD_PRI, LEAD_OBJECTIONS, LEAD_OUTCOMES, STAGE_EXIT, leadWaNumber, leadPhoneKey, leadIg, kwClock, kwDay, fmtMins, leadLastActivity, leadStageSince, leadWaiting, leadSalesPeople, canAssignLeads, leadSlaDue, leadPriorityOf, pickLeadOwner, leadDuplicate, leadFlags, leadSlaSweep, leadSlots, leadWaText, leadById, setLeadField, toggleLeadQual, logLeadActivity, confirmLeadLoss, leadToClient, leadScope, leadFilterSet, leadSearch, setLeadSetting, demoSampleLead, leadNewForm, renderLeadsToday, renderLeadsBoard, renderLeadsAll, leadCard, leadBody, leadTrackHTML, renderLeadsSpeedCard, renderLeadsLossCard, renderLeadsSetup}); }catch(e){ console.warn('export failed', e); }
 
 const __LIVE_CFG = window.AGENCY_LIVE_CONFIG; const __LIVE_ON = !!(__LIVE_CFG && __LIVE_CFG.url && !/YOUR_/.test(__LIVE_CFG.url));
 if(!__LIVE_ON) loadAll().catch(err=>{

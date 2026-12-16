@@ -14,14 +14,14 @@
   if(/type=(invite|recovery|magiclink|signup)/.test(urlHash)) LIVE.needPassword = true;
 
   /* ---------- collections ---------- */
-  const SINGLE = new Set(['chats','notifprefs','bonusRuns','closes','capHistory','finSettings','freelancerPaid']);
+  const SINGLE = new Set(['chats','notifprefs','bonusRuns','closes','capHistory','finSettings','freelancerPaid','leadSettings']);
   const NEWEST_FIRST = new Set(['audit','notifications','comments','campaignChanges','contentbank']);
   const SPLIT = {
     team:       {to:'salaries',   keys:['monthlySalary','settlement'], canWrite:()=>can('seeSalaries')},
     finSettings:{to:'finPrivate', keys:['revenueTarget','cashOnHand','collectionRate','budget','varianceThreshold','marginFloor','bonusBudget','salesCommissionPct','commissionScope'], canWrite:()=>can('approveExpense')},
   };
   const STATE_KEY = {team:'team', clients:'clients', bookings:'bookings', chats:'chats', metrics:'metrics', posts:'posts', files:'files', leads:'leads', complaints:'complaints', notifications:'notifications', comments:'comments', audit:'audit', escalations:'escalations', contentbank:'contentBank', notifprefs:'notifPrefs', compensation:'compensation', kpi:'kpiEvents', templates:'templates', invoices:'invoices', discounts:'discountRequests', campaigns:'campaignReports',
-    expenses:'expenses', leaves:'leaves', checkins:'checkins', reviews:'reviews', bonusRuns:'bonusRuns', risks:'risks', accessGrants:'accessGrants', surveys:'surveys', closes:'closes', capHistory:'capHistory', finSettings:'finSettings', freelancerPaid:'freelancerPaid', jobs:'jobs', candidates:'candidates', churnLog:'churnLog', campaignChanges:'campaignChanges', extras:'extras'};
+    expenses:'expenses', leaves:'leaves', checkins:'checkins', reviews:'reviews', bonusRuns:'bonusRuns', risks:'risks', accessGrants:'accessGrants', surveys:'surveys', closes:'closes', capHistory:'capHistory', finSettings:'finSettings', freelancerPaid:'freelancerPaid', jobs:'jobs', candidates:'candidates', churnLog:'churnLog', campaignChanges:'campaignChanges', extras:'extras', leadSettings:'leadSettings'};
   LIVE.role = ()=> LIVE.profile ? LIVE.profile.role : null;
   LIVE.isAdmin = ()=> !!(LIVE.profile && LIVE.profile.is_admin && LIVE.profile.active);
   const coll = key => String(key).replace(/^agency_/,'');
@@ -180,6 +180,7 @@
       STATE.view='admin';
       const m=STATE.team.find(x=>x.id===p.member_id); if(m) STATE.currentMember.name=m.name;
       logAudit(null,'تسجيل دخول', ROLES[p.role].label);
+      startRealtime();
     }
     render();
   }
@@ -455,6 +456,203 @@
     Object.entries(STATE_KEY).forEach(([c,k])=>{ out.data[c]=STATE[k]; });
     const blob=new Blob([JSON.stringify(out,null,1)],{type:'application/json'}); const a=document.createElement('a');
     a.href=URL.createObjectURL(blob); a.download='gorillas-agencyos-backup-'+today()+'.json'; a.click();
+  };
+
+  /* ---------- instant updates: new leads and notifications arrive without a refresh ---------- */
+  const RT_COLS = {leads:'leads', notifications:'notifications'};
+  function rtApply(ev, row, oldRow){
+    const c = (row && row.collection) || (oldRow && oldRow.collection); const k = RT_COLS[c]; if(!k || !Array.isArray(STATE[k])) return false;
+    const snap = LIVE.snap[c] || (LIVE.snap[c] = new Map());
+    const cache = LIVE.cache[c] || (LIVE.cache[c] = []);
+    if(ev==='DELETE'){
+      const id = String((oldRow||{}).id||''); if(!id) return false;
+      const i = STATE[k].findIndex(x=>String(x.id)===id); if(i<0) return false;
+      if(snap.has(id) && snap.get(id)!==JSON.stringify(STATE[k][i])) return false;           // unsaved local edit wins
+      STATE[k].splice(i,1); snap.delete(id); LIVE.cache[c] = cache.filter(r=>r.id!==id); return true;
+    }
+    const id = String(row.id), data = row.data; if(!data) return false;
+    const ci = cache.findIndex(r=>r.id===id); if(ci<0) cache.push(row); else cache[ci]=row;
+    const i = STATE[k].findIndex(x=>String(x.id)===id);
+    if(i<0){ (c==='notifications'? STATE[k].unshift(data) : STATE[k].unshift(data)); snap.set(id, JSON.stringify(data)); return ev==='INSERT' ? 'new' : true; }
+    const local = JSON.stringify(STATE[k][i]);
+    if(local===JSON.stringify(data)){ snap.set(id, local); return false; }
+    if(snap.has(id) && snap.get(id)!==local) return false;                                   // unsaved local edit wins; its save follows
+    STATE[k][i] = data; snap.set(id, JSON.stringify(data)); return true;
+  }
+  let rtTimer = null;
+  function rtRender(){
+    clearTimeout(rtTimer);
+    rtTimer = setTimeout(()=>{
+      const a = document.activeElement;
+      if(a && /INPUT|TEXTAREA|SELECT/.test(a.tagName)){ LIVE.rtDirty = true; return; }      // don't disturb typing — render on blur
+      LIVE.rtDirty = false; render();
+    }, 250);
+  }
+  document.addEventListener('focusout', ()=>{ if(LIVE.rtDirty) setTimeout(()=>{ const a=document.activeElement; if(!(a && /INPUT|TEXTAREA|SELECT/.test(a.tagName)) && LIVE.rtDirty){ LIVE.rtDirty=false; render(); } }, 300); }, true);
+  function startRealtime(){
+    if(LIVE.rt || !LIVE.profile || LIVE.profile.role==='client') return;
+    try{
+      LIVE.rt = sb.channel('records-live')
+        .on('postgres_changes', {event:'*', schema:'public', table:'records', filter:'collection=in.(leads,notifications)'}, (p)=>{
+          try{
+            const r = rtApply(p.eventType, p.new && p.new.collection ? p.new : null, p.old);
+            if(!r) return;
+            if(r==='new' && p.new.collection==='leads'){
+              const l = p.new.data || {};
+              if(l.ownerId===STATE.currentMemberId || (typeof canAssignLeads==='function' && canAssignLeads()))
+                toast('📥 عميل محتمل جديد: '+(l.name||'')+(l.company?' — '+l.company:'')+(l.ownerId===STATE.currentMemberId?' — لك، تواصل الحين':''));
+            }
+            rtRender();
+          }catch(e){ console.warn('realtime apply', e); }
+        })
+        .subscribe((st)=>{ LIVE.rtStatus = st; });
+    }catch(e){ console.warn('realtime', e); }
+  }
+  LIVE.startRealtime = startRealtime;
+
+  /* ---------- admin: Meta Lead Ads (Make) + Google Sheets connection ---------- */
+  const FN_URL = CFG.url.replace(/\/+$/,'') + '/functions/v1/lead-intake';
+  const LI = LIVE.leadInt = {status:null, loading:false, err:'', key:'', token:'', sheetUrl:'', test:null, busy:false};
+  const rand = (n)=>{ const a=new Uint8Array(n); crypto.getRandomValues(a); return btoa(String.fromCharCode(...a)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''); };
+  async function sha256hex(t){ const b=await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t)); return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join(''); }
+  async function loadIntStatus(){
+    if(LI.loading) return; LI.loading=true;
+    try{ const {data, error} = await sb.rpc('admin_secret_status'); if(error) throw error; LI.status = data||{}; LI.err=''; }
+    catch(e){ LI.err = /function .* does not exist|Could not find/i.test(e.message||'') ? 'الربط لم يُفعّل في قاعدة البيانات بعد.' : (e.message||String(e)); LI.status = LI.status||{}; }
+    LI.loading=false; render();
+  }
+  async function setSecret(k, v){ const {error} = await sb.rpc('admin_set_secret', {k, v}); if(error) throw error; }
+  const esc2 = (t)=> (typeof esc==='function'? esc(t) : String(t));
+  const fmtAt = (iso)=>{ try{ return new Date(iso).toLocaleString('ar-KW-u-nu-latn',{dateStyle:'medium', timeStyle:'short', timeZone:'Asia/Kuwait'}); }catch(e){ return iso; } };
+  function sheetScript(token){
+    return `/* Gorillas AgencyOS → Google Sheet (Leads). Paste into Extensions → Apps Script, then Deploy → New deployment → Web app. */
+const TOKEN = '${token||'ضع_رمز_الشيت_هنا'}';
+const SHEET = 'Leads';
+const HEAD = ['Lead ID','وصل','الاسم','الشركة','الانستقرام','الرقم','الإيميل','مجال النشاط','الخدمة المطلوبة','متى يبي يبدأ','المصدر','الحملة / الإعلان','الأولوية','المسؤول','المرحلة','أول تواصل','آخر تواصل','موعد المتابعة','الخطوة الجاية','ملاحظات','سبب الخسارة','القيمة (د.ك)','آخر تحديث'];
+const KEYS = ['lead_id','arrived','name','company','instagram','phone','email','industry','service','start','source','campaign','priority','owner','stage','first_contact','last_contact','next_follow_up','next_step','notes','loss','value','updated'];
+
+function doPost(e) {
+  var b;
+  try { b = JSON.parse(e.postData.contents); } catch (x) { return out_({ok:false, error:'bad json'}); }
+  if (!b || b.token !== TOKEN) return out_({ok:false, error:'unauthorized'});
+  var id = String(b.lead_id || ''); if (!id) return out_({ok:false, error:'no id'});
+  var lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    var sh = sheet_(), last = sh.getLastRow(), row = 0;
+    if (last > 1) { var f = sh.getRange(2, 1, last - 1, 1).createTextFinder(id).matchEntireCell(true).findNext(); if (f) row = f.getRow(); }
+    if (b.deleted) { if (row) sh.getRange(row, KEYS.indexOf('stage') + 1).setValue('🗑 حُذف من النظام'); return out_({ok:true}); }
+    var vals = [KEYS.map(function (k) { return b[k] == null ? '' : String(b[k]); })];
+    if (!row) row = last + 1;
+    sh.getRange(row, 1, 1, KEYS.length).setNumberFormat('@').setValues(vals);
+    return out_({ok:true, row: row});
+  } finally { lock.releaseLock(); }
+}
+function sheet_() {
+  var ss = SpreadsheetApp.getActive(), sh = ss.getSheetByName(SHEET);
+  if (!sh) sh = ss.insertSheet(SHEET);
+  if (sh.getLastRow() === 0) {
+    sh.appendRow(HEAD); sh.setFrozenRows(1); sh.setRightToLeft(true);
+    sh.getRange(1, 1, 1, HEAD.length).setFontWeight('bold').setBackground('#1d2a3e').setFontColor('#ffffff');
+  }
+  return sh;
+}
+function setup() { sheet_(); }
+function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
+`;
+  }
+  const MAKE_FIELDS = [['lead_id','ID (رقم الـ Lead)'],['full_name','Full name — الاسم'],['phone','Phone number — الرقم'],['email','Email (إذا موجود)'],['company','جواب «اسم الشركة»'],['instagram','جواب «حساب الانستقرام»'],['industry','جواب «مجال النشاط»'],['service','جواب «الخدمة المطلوبة»'],['start','جواب «متى تبي تبدأ»'],['campaign_name','Campaign name'],['ad_name','Ad name'],['form_name','Form name']];
+  window.renderLeadIntegration = function(){
+    if(!isAdmin()) return '';
+    if(LI.status===null && !LI.loading) setTimeout(loadIntStatus, 0);
+    const st = LI.status||{}, has = k=>!!st[k];
+    const row = (ok, t)=>`<div style="display:flex;gap:8px;align-items:center;padding:4px 0;"><span class="badge ${ok?'client-visible':'risk'}">${ok?'✔ جاهز':'✖ ناقص'}</span><span>${t}</span></div>`;
+    const copyBtn = (id)=>`<button class="btn btn-sm btn-ghost" onclick="liveCopy('${id}')">📋 نسخ</button>`;
+    return `<div class="card"><h3>🔌 الربط: إعلانات ميتا ← النظام ← Google Sheets</h3>
+      ${LI.err?`<div class="critical-box"><div class="critical-head">⚠️ ${esc2(LI.err)}</div></div>`:''}
+      ${LI.loading&&!LI.status?'<p class="hint">جاري التحقق…</p>':`
+      ${row(has('lead_intake_key_hash'), 'مفتاح Make'+(has('lead_intake_key_hash')?' — آخر إنشاء '+fmtAt(st.lead_intake_key_hash.at):''))}
+      ${row(has('sheet_token') && has('sheet_webhook_url'), 'Google Sheet'+(has('sheet_webhook_url')?' — '+esc2(st.sheet_webhook_url.hint||'')+' · '+fmtAt(st.sheet_webhook_url.at):''))}`}
+      <p class="hint">كل عميل محتمل يعبّي فورم الإعلان يوصل هنا خلال ثواني، ينعطى لموظف المبيعات الأعلى KPI، وينحفظ صف له بالشيت ويتحدث كل ما تغيّرت حالته.</p></div>
+
+    <div class="card"><h3>1️⃣ Make — من فورم ميتا للنظام</h3>
+      <ol class="hint" style="margin:0 0 10px; padding-inline-start:18px;">
+        <li>في Make: سيناريو جديد ← <b>Facebook Lead Ads ← Watch Leads</b> ← اختر صفحة Gorillas والفورم.</li>
+        <li>أضف بعده <b>HTTP ← Make a request</b>: الطريقة <b>POST</b>، والرابط:</li></ol>
+      <div class="lead-copy"><code id="li-url">${esc2(FN_URL)}</code>${copyBtn('li-url')}</div>
+      <ol class="hint" start="3" style="margin:10px 0; padding-inline-start:18px;">
+        <li>Headers: أضف <b>x-intake-key</b> وقيمته المفتاح اللي تنشئه تحت (تلصقه أنت بـ Make).</li>
+        <li>Body type: <b>Application/x-www-form-urlencoded</b> ← أضف هالحقول (Key بالضبط كما هو، والقيمة اخترها من مخرجات Watch Leads):</li></ol>
+      ${bizTable(['Key','القيمة من Watch Leads'], MAKE_FIELDS.map(([k,v])=>`<tr><td dir="ltr" style="font-family:ui-monospace,monospace;"><b>${k}</b></td><td>${v}</td></tr>`))}
+      <p class="hint">أي سؤال إضافي بالفورم: أضفه بأي اسم — يظهر ببطاقة العميل المحتمل تحت «تفاصيل الفورم». نفس الـ Lead لو انرسل مرتين ما يتكرر.</p>
+      ${LI.key?`<div class="gate-box"><b>🔑 مفتاحك الجديد — يظهر مرة وحدة فقط:</b><div class="lead-copy" style="margin-top:6px;"><code id="li-key">${esc2(LI.key)}</code>${copyBtn('li-key')}</div><p class="hint" style="margin:6px 0 0;">انسخه الحين والصقه بـ Make. النظام يحفظ بصمته فقط، فما نقدر نعرضه مرة ثانية. <button class="btn btn-sm btn-ghost" onclick="liveHideKey()">أخفيه</button></p></div>`
+        :`<button class="btn btn-sm" ${LI.busy?'disabled':''} onclick="liveNewIntakeKey()">🔑 ${has('lead_intake_key_hash')?'إنشاء مفتاح جديد (يوقف القديم)':'إنشاء مفتاح Make'}</button>`}
+      <p class="hint">5. شغّل السيناريو (ON) وجرّبه بـ «Run once» مع Lead تجريبي من <b>Meta Lead Ads Testing Tool</b>. بالخطة المجانية، Make يفحص الفورم كل 15 دقيقة كحد أدنى إذا ما كان التريقر فوري.</p></div>
+
+    <div class="card"><h3>2️⃣ Google Sheets — أرشيف وحالة محدّثة</h3>
+      <ol class="hint" style="margin:0 0 10px; padding-inline-start:18px;">
+        <li>افتح شيت جديد ← <b>Extensions ← Apps Script</b> ← امسح الموجود والصق الكود تحت.</li>
+        <li>شغّل الدالة <b>setup</b> مرة (يطلب صلاحية الشيت — وافق).</li>
+        <li><b>Deploy ← New deployment ← Web app</b>: Execute as <b>Me</b> · Who has access <b>Anyone</b> ← Deploy ← انسخ رابط <b>Web app URL</b> (ينتهي بـ /exec).</li>
+        <li>الصق الرابط تحت واحفظ.</li></ol>
+      ${LI.token?`<div class="gate-box" style="margin-bottom:10px;"><b>📄 كود الشيت — فيه رمز سري يظهر مرة وحدة:</b><div class="lead-copy" style="align-items:flex-start; margin-top:6px;"><pre class="lead-code" id="li-code" style="flex:1;">${esc2(sheetScript(LI.token))}</pre>${copyBtn('li-code')}</div></div>`
+        :`<button class="btn btn-sm" ${LI.busy?'disabled':''} onclick="liveNewSheetToken()">📄 ${has('sheet_token')?'إنشاء كود جديد (يوقف القديم)':'إنشاء كود الشيت'}</button>`}
+      <div class="form-grid" style="margin-top:10px;"><div class="field" style="grid-column:1/-1;"><label>رابط Web app</label><input id="li-sheet" dir="ltr" placeholder="https://script.google.com/macros/s/…/exec" value="${esc2(LI.sheetUrl)}" oninput="AGENCY_LIVE.leadInt.sheetUrl=this.value"/></div></div>
+      <div class="acct-actions"><button class="btn btn-sm" ${LI.busy?'disabled':''} onclick="liveSaveSheetUrl()">💾 حفظ الرابط</button>${has('sheet_webhook_url')?`<button class="btn btn-sm btn-danger-ghost" onclick="liveStopSheet()">إيقاف المزامنة</button>`:''}</div>
+      <p class="hint">الشيت يتحدث تلقائياً كل ما تغيّرت مرحلة العميل المحتمل أو مسؤوله أو موعد متابعته أو ملاحظاته. التعديل يكون من النظام، والشيت للأرشيف والمشاركة.</p></div>
+
+    <div class="card"><h3>3️⃣ تجربة الربط</h3>
+      <p class="hint" style="margin-top:0;">يرسل عميل محتمل تجريبي عبر نفس الطريق اللي يمشي فيه عميل ميتا الحقيقي (التوزيع، وقت الرد، الإشعار، والشيت).</p>
+      <button class="btn btn-sm" ${LI.busy?'disabled':''} onclick="liveTestLead()">📤 إرسال عميل محتمل تجريبي</button>
+      ${LI.test?`<div class="${LI.test.ok?'gate-box':'critical-box'}" style="margin-top:10px;">${LI.test.ok?`✅ وصل — المسؤول: <b>${esc2(LI.test.owner||'بدون (توزيع يدوي)')}</b> · الأولوية ${esc2(LI.test.priority||'')}${LI.test.respond_before_iso?' · لازم يتواصل قبل '+esc2(kwClock(LI.test.respond_before_iso))+' '+esc2(kwDay(LI.test.respond_before_iso)):''}${LI.test.duplicate_of?' · ⚠️ موجود مسبقاً: '+esc2(LI.test.duplicate_of):''}`:'⚠️ '+esc2(LI.test.error||'فشل')}</div>`:''}
+    </div>`;
+  };
+  window.liveCopy = async function(id){
+    const el=document.getElementById(id); if(!el) return; const t=el.innerText;
+    try{ await navigator.clipboard.writeText(t); toast('📋 تم النسخ'); }
+    catch(e){ const r=document.createRange(); r.selectNodeContents(el); const s=getSelection(); s.removeAllRanges(); s.addRange(r); toast('حدّدنا النص — انسخه (Ctrl/⌘+C)'); }
+  };
+  window.liveHideKey = function(){ LI.key=''; render(); };
+  window.liveNewIntakeKey = async function(){
+    if(!isAdmin()) return;
+    if(LI.status && LI.status.lead_intake_key_hash && !confirm('إنشاء مفتاح جديد يوقف المفتاح الحالي — لازم تحدّثه بـ Make. نكمل؟')) return;
+    LI.busy=true; render();
+    try{ const key='gk_'+rand(30); await setSecret('lead_intake_key_hash', await sha256hex(key)); LI.key=key; logAudit(null,'ربط العملاء المحتملين','إنشاء مفتاح Make جديد'); await loadIntStatus(); }
+    catch(e){ toast('⚠️ '+(e.message||e), true); }
+    LI.busy=false; render();
+  };
+  window.liveNewSheetToken = async function(){
+    if(!isAdmin()) return;
+    if(LI.status && LI.status.sheet_token && !confirm('كود جديد يوقف الشيت الحالي لين تلصق الكود الجديد بـ Apps Script وتنشره. نكمل؟')) return;
+    LI.busy=true; render();
+    try{ const t=rand(30); await setSecret('sheet_token', t); LI.token=t; logAudit(null,'ربط العملاء المحتملين','إنشاء كود Google Sheet'); await loadIntStatus(); }
+    catch(e){ toast('⚠️ '+(e.message||e), true); }
+    LI.busy=false; render();
+  };
+  window.liveSaveSheetUrl = async function(){
+    if(!isAdmin()) return;
+    const u=String((document.getElementById('li-sheet')||{}).value||LI.sheetUrl||'').trim();
+    if(!/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(u)){ toast('الرابط لازم يكون رابط Web app من Apps Script وينتهي بـ /exec', true); return; }
+    LI.busy=true; render();
+    try{ await setSecret('sheet_webhook_url', u); LI.sheetUrl=''; logAudit(null,'ربط العملاء المحتملين','حفظ رابط Google Sheet'); toast('✅ انحفظ — أي تغيير على العملاء المحتملين يوصل للشيت'); await loadIntStatus(); }
+    catch(e){ toast('⚠️ '+(e.message||e), true); }
+    LI.busy=false; render();
+  };
+  window.liveStopSheet = async function(){
+    if(!isAdmin() || !confirm('إيقاف مزامنة الشيت؟ (الشيت نفسه يبقى كما هو)')) return;
+    try{ await setSecret('sheet_webhook_url', ''); logAudit(null,'ربط العملاء المحتملين','إيقاف مزامنة Google Sheet'); await loadIntStatus(); }catch(e){ toast('⚠️ '+(e.message||e), true); }
+  };
+  window.liveTestLead = async function(){
+    if(!isAdmin()) return;
+    LI.busy=true; LI.test=null; render();
+    try{
+      const n=Math.floor(100+Math.random()*900);
+      const {data, error} = await sb.functions.invoke('lead-intake', {body:{lead_id:'test'+Date.now(), campaign_name:'تجربة الربط', ad_name:'تجربة', form_name:'فورم تجريبي', platform:'ig',
+        field_data:[{name:'full_name', values:['عميل تجريبي '+n]},{name:'phone_number', values:['+9655'+String(Math.floor(1000000+Math.random()*8999999))]},{name:'اسم الشركة', values:['شركة تجربة '+n]},
+          {name:'رابط حساب الانستقرام', values:['@gorillas_test_'+n]},{name:'مجال النشاط', values:['مطاعم']},{name:'الخدمة المطلوبة', values:['إدارة إعلانات']},{name:'متى تبي تبدأ؟', values:['فوراً']}]}});
+      if(error){ let msg=error.message||String(error); try{ const j=await error.context.json(); msg=j.error||msg; }catch(e){} throw new Error(msg); }
+      LI.test=Object.assign({ok:true}, data||{});
+    }catch(e){ LI.test={ok:false, error:e.message||String(e)}; }
+    LI.busy=false; render();
   };
 
   /* ---------- keep everyone's screen fresh (no overwrite while typing) ---------- */
