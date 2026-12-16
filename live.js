@@ -525,11 +525,16 @@
   const esc2 = (t)=> (typeof esc==='function'? esc(t) : String(t));
   const fmtAt = (iso)=>{ try{ return new Date(iso).toLocaleString('ar-KW-u-nu-latn',{dateStyle:'medium', timeStyle:'short', timeZone:'Asia/Kuwait'}); }catch(e){ return iso; } };
   function sheetScript(token){
+    /* lines 1–2 stay the same in every version, so the code can be updated without retyping the secret on line 2 */
     return `/* Gorillas AgencyOS → Google Sheet (Leads). Paste into Extensions → Apps Script, then Deploy → New deployment → Web app. */
 const TOKEN = '${token||'ضع_رمز_الشيت_هنا'}';
+/* v2 — the sheet is a permanent record: every column is written by its header name, rows are NEVER deleted
+   (an archived / deleted lead only gets a date in «مؤرشف / محذوف من النظام»), and columns you add yourself are never touched. */
 const SHEET = 'Leads';
-const HEAD = ['Lead ID','وصل','الاسم','الشركة','الانستقرام','الرقم','الإيميل','مجال النشاط','الخدمة المطلوبة','متى يبي يبدأ','المصدر','الحملة / الإعلان','الأولوية','المسؤول','المرحلة','أول تواصل','آخر تواصل','موعد المتابعة','الخطوة الجاية','ملاحظات','سبب الخسارة','القيمة (د.ك)','آخر تحديث'];
-const KEYS = ['lead_id','arrived','name','company','instagram','phone','email','industry','service','start','source','campaign','priority','owner','stage','first_contact','last_contact','next_follow_up','next_step','notes','loss','value','updated'];
+const COLUMNS = ['Lead ID','وصل','الاسم','الشركة','الانستقرام','الرقم','الإيميل','مجال النشاط','الخدمة المطلوبة','متى يبي يبدأ','المصدر','الحملة / الإعلان','الأولوية','المسؤول','حالة العميل','مفتوح / مغلق','المرحلة','أول تواصل','آخر تواصل','موعد المتابعة','الخطوة الجاية','ملاحظات','سبب الإغلاق','القيمة (د.ك)','تاريخ الإغلاق','مؤرشف / محذوف من النظام','آخر تحديث'];
+const ID = 'Lead ID', GONE = 'مؤرشف / محذوف من النظام', UPDATED = 'آخر تحديث', STATUS = 'حالة العميل', VALUE = 'القيمة (د.ك)';
+const COLORS = {'جديد':'#e8f0fe','لا يرد':'#fde7e9','خلال المتابعة':'#fff4e5','عرض مفتوح':'#e6f4ea','مؤجل':'#f1f3f4','تم التوقيع':'#ceead6','غير مهتم':'#fad2cf','غير مؤهل':'#e8eaed','مهمل':'#e8eaed'};
+const OLD = {arrived:'وصل',name:'الاسم',company:'الشركة',instagram:'الانستقرام',phone:'الرقم',email:'الإيميل',industry:'مجال النشاط',service:'الخدمة المطلوبة',start:'متى يبي يبدأ',source:'المصدر',campaign:'الحملة / الإعلان',priority:'الأولوية',owner:'المسؤول',stage:'المرحلة',first_contact:'أول تواصل',last_contact:'آخر تواصل',next_follow_up:'موعد المتابعة',next_step:'الخطوة الجاية',notes:'ملاحظات',loss:'سبب الإغلاق',value:VALUE,updated:UPDATED};
 
 function doPost(e) {
   var b;
@@ -538,25 +543,60 @@ function doPost(e) {
   var id = String(b.lead_id || ''); if (!id) return out_({ok:false, error:'no id'});
   var lock = LockService.getScriptLock(); lock.waitLock(20000);
   try {
-    var sh = sheet_(), last = sh.getLastRow(), row = 0;
-    if (last > 1) { var f = sh.getRange(2, 1, last - 1, 1).createTextFinder(id).matchEntireCell(true).findNext(); if (f) row = f.getRow(); }
-    if (b.deleted) { if (row) sh.getRange(row, KEYS.indexOf('stage') + 1).setValue('🗑 حُذف من النظام'); return out_({ok:true}); }
-    var vals = [KEYS.map(function (k) { return b[k] == null ? '' : String(b[k]); })];
-    if (!row) row = last + 1;
-    sh.getRange(row, 1, 1, KEYS.length).setNumberFormat('@').setValues(vals);
-    return out_({ok:true, row: row});
+    var sh = sheet_(), cells = [[ID, id]];
+    if (b.deleted) cells.push([GONE, 'محذوف من النظام ' + (b.at || '')], [UPDATED, String(b.at || '')]);
+    else if (Array.isArray(b.cells)) cells = cells.concat(b.cells);
+    else Object.keys(OLD).forEach(function (k) { if (b[k] != null) cells.push([OLD[k], b[k]]); });   // the first version's format
+    var cols = columns_(sh, cells.map(function (c) { return String(c[0]); }));
+    var row = findRow_(sh, cols[ID], id);
+    if (!row) { if (b.deleted) return out_({ok:true, row:0}); row = sh.getLastRow() + 1; }
+    write_(sh, row, cols, cells);
+    return out_({ok:true, row:row});
   } finally { lock.releaseLock(); }
 }
+function findRow_(sh, col, id) {
+  var last = sh.getLastRow(); if (last < 2) return 0;
+  var f = sh.getRange(2, col, last - 1, 1).createTextFinder(id).matchEntireCell(true).findNext();
+  return f ? f.getRow() : 0;
+}
+function columns_(sh, names) {          // header → column number; a missing header is added at the end
+  var n = Math.max(sh.getLastColumn(), 1), head = sh.getRange(1, 1, 1, n).getValues()[0], cols = {};
+  head.forEach(function (h, i) { if (h !== '' && !cols[h]) cols[String(h)] = i + 1; });
+  var end = head.filter(function (h) { return h !== ''; }).length ? head.length : 0;
+  names.forEach(function (h) { if (!cols[h]) { end++; sh.getRange(1, end).setValue(h); style_(sh.getRange(1, end)); cols[h] = end; } });
+  return cols;
+}
+function write_(sh, row, cols, cells) {
+  var m = {};
+  cells.forEach(function (c) { var col = cols[String(c[0])]; if (col) m[col] = c[1] == null ? '' : String(c[1]); });
+  var ks = Object.keys(m).map(Number).sort(function (a, b) { return a - b; }), i = 0;
+  while (i < ks.length) {                // one write per run of side-by-side columns
+    var j = i; while (j + 1 < ks.length && ks[j + 1] === ks[j] + 1) j++;
+    var vals = []; for (var k = i; k <= j; k++) vals.push(m[ks[k]]);
+    sh.getRange(row, ks[i], 1, vals.length).setNumberFormat('@').setValues([vals]);
+    i = j + 1;
+  }
+  var v = m[cols[VALUE]];
+  if (cols[VALUE] && v !== undefined && v !== '' && !isNaN(Number(v))) sh.getRange(row, cols[VALUE]).setNumberFormat('#,##0.###').setValue(Number(v));
+  var s = m[cols[STATUS]];
+  if (cols[STATUS] && s !== undefined) sh.getRange(row, cols[STATUS]).setBackground(COLORS[s] || null);
+}
+function style_(r) { r.setFontWeight('bold').setBackground('#1d2a3e').setFontColor('#ffffff'); }
 function sheet_() {
   var ss = SpreadsheetApp.getActive(), sh = ss.getSheetByName(SHEET);
   if (!sh) sh = ss.insertSheet(SHEET);
-  if (sh.getLastRow() === 0) {
-    sh.appendRow(HEAD); sh.setFrozenRows(1); sh.setRightToLeft(true);
-    sh.getRange(1, 1, 1, HEAD.length).setFontWeight('bold').setBackground('#1d2a3e').setFontColor('#ffffff');
-  }
+  if (sh.getLastRow() === 0) { sh.getRange(1, 1, 1, COLUMNS.length).setValues([COLUMNS]); style_(sh.getRange(1, 1, 1, COLUMNS.length)); sh.setFrozenRows(1); sh.setRightToLeft(true); }
   return sh;
 }
-function setup() { sheet_(); }
+// run once after pasting: lays the columns out in order (only while the sheet has no rows yet; otherwise it only adds what is missing)
+function setup() {
+  var sh = sheet_();
+  if (sh.getLastRow() <= 1) {
+    sh.getRange(1, 1, 1, Math.max(sh.getLastColumn(), 1)).clearContent().clearFormat();
+    sh.getRange(1, 1, 1, COLUMNS.length).setValues([COLUMNS]); style_(sh.getRange(1, 1, 1, COLUMNS.length));
+  } else columns_(sh, COLUMNS);
+  sh.setFrozenRows(1); sh.setRightToLeft(true);
+}
 function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON); }
 `;
   }
@@ -588,7 +628,8 @@ function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).set
         :`<button class="btn btn-sm" ${LI.busy?'disabled':''} onclick="liveNewIntakeKey()">🔑 ${has('lead_intake_key_hash')?'إنشاء مفتاح جديد (يوقف القديم)':'إنشاء مفتاح Make'}</button>`}
       <p class="hint">5. شغّل السيناريو (ON) وجرّبه بـ «Run once» مع Lead تجريبي من <b>Meta Lead Ads Testing Tool</b>. بالخطة المجانية، Make يفحص الفورم كل 15 دقيقة كحد أدنى إذا ما كان التريقر فوري.</p></div>
 
-    <div class="card"><h3>2️⃣ Google Sheets — أرشيف وحالة محدّثة</h3>
+    <div class="card"><h3>2️⃣ Google Sheets — مرجع دائم وحالة محدّثة</h3>
+      <p class="hint">الشيت سجل دائم: كل عميل محتمل له صف بحالته (من الـ9 حالات المعتمدة) ويتحدث تلقائياً. <b>ما ينحذف أي صف أبداً</b> — العميل اللي ينأرشف أو ينحذف من النظام يبقى صفه وينكتب تاريخه بعمود «مؤرشف / محذوف من النظام». الأعمدة اللي تضيفها بنفسك بالشيت ما يلمسها النظام، بس تعديل أعمدة النظام يدوياً ينكتب فوقه مع أول تحديث.</p>
       <ol class="hint" style="margin:0 0 10px; padding-inline-start:18px;">
         <li>افتح شيت جديد ← <b>Extensions ← Apps Script</b> ← امسح الموجود والصق الكود تحت.</li>
         <li>شغّل الدالة <b>setup</b> مرة (يطلب صلاحية الشيت — وافق).</li>
