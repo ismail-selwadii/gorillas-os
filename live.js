@@ -7,6 +7,7 @@
 (function(){
   const CFG = window.AGENCY_LIVE_CONFIG;
   if(!CFG || !CFG.url || /YOUR_/.test(CFG.url)){ return; }                  // not configured → local demo mode
+  if(/^#sign=/.test(location.hash||'')){ return; }                           // a client signing a contract: no login, the page talks to the contract-sign function
   if(!window.supabase){ const r=document.getElementById('root'); if(r) r.innerHTML='<div style="padding:40px;text-align:center;font-family:Tajawal,sans-serif;direction:rtl">تعذّر تحميل مكتبة الاتصال بقاعدة البيانات — تحقق من الإنترنت وحدّث الصفحة.</div>'; return; }
   const sb = window.supabase.createClient(CFG.url, CFG.anonKey, {auth:{persistSession:true, autoRefreshToken:true, detectSessionInUrl:true}});
   const LIVE = window.AGENCY_LIVE = {sb, profile:null, profiles:[], invites:[], cache:{}, meta:new Set(), snap:{}, queue:{}, pending:0, lastInput:Date.now(), authMode:'login', needPassword:false, msg:'', err:''};
@@ -14,14 +15,15 @@
   if(/type=(invite|recovery|magiclink|signup)/.test(urlHash)) LIVE.needPassword = true;
 
   /* ---------- collections ---------- */
-  const SINGLE = new Set(['chats','notifprefs','bonusRuns','closes','capHistory','finSettings','freelancerPaid','leadSettings']);
+  const SINGLE = new Set(['chats','notifprefs','bonusRuns','closes','capHistory','finSettings','freelancerPaid','leadSettings','incentiveRuns','payrollRuns']);
   const NEWEST_FIRST = new Set(['audit','notifications','comments','campaignChanges','contentbank']);
   const SPLIT = {
     team:       {to:'salaries',   keys:['monthlySalary','settlement'], canWrite:()=>can('seeSalaries')},
-    finSettings:{to:'finPrivate', keys:['revenueTarget','cashOnHand','collectionRate','budget','varianceThreshold','marginFloor','bonusBudget','salesCommissionPct','commissionScope'], canWrite:()=>can('approveExpense')},
+    finSettings:{to:'finPrivate', keys:['revenueTarget','cashOnHand','collectionRate','budget','varianceThreshold','marginFloor','bonusBudget','salesCommissionPct','commissionScope','accounts','incentivePct','leaderIncentivePct'], canWrite:()=>can('approveExpense')},
   };
   const STATE_KEY = {team:'team', clients:'clients', bookings:'bookings', chats:'chats', metrics:'metrics', posts:'posts', files:'files', leads:'leads', complaints:'complaints', notifications:'notifications', comments:'comments', audit:'audit', escalations:'escalations', contentbank:'contentBank', notifprefs:'notifPrefs', compensation:'compensation', kpi:'kpiEvents', templates:'templates', invoices:'invoices', discounts:'discountRequests', campaigns:'campaignReports',
-    expenses:'expenses', leaves:'leaves', checkins:'checkins', reviews:'reviews', bonusRuns:'bonusRuns', risks:'risks', accessGrants:'accessGrants', surveys:'surveys', closes:'closes', capHistory:'capHistory', finSettings:'finSettings', freelancerPaid:'freelancerPaid', jobs:'jobs', candidates:'candidates', churnLog:'churnLog', campaignChanges:'campaignChanges', extras:'extras', leadSettings:'leadSettings'};
+    expenses:'expenses', leaves:'leaves', checkins:'checkins', reviews:'reviews', bonusRuns:'bonusRuns', risks:'risks', accessGrants:'accessGrants', surveys:'surveys', closes:'closes', capHistory:'capHistory', finSettings:'finSettings', freelancerPaid:'freelancerPaid', jobs:'jobs', candidates:'candidates', churnLog:'churnLog', campaignChanges:'campaignChanges', extras:'extras', leadSettings:'leadSettings',
+    ledger:'ledger', bankLines:'bankLines', incentiveRuns:'incentiveRuns', incentives:'incentives', deals:'deals', payrollRuns:'payrollRuns'};
   LIVE.role = ()=> LIVE.profile ? LIVE.profile.role : null;
   LIVE.isAdmin = ()=> !!(LIVE.profile && LIVE.profile.is_admin && LIVE.profile.active);
   const coll = key => String(key).replace(/^agency_/,'');

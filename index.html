@@ -766,7 +766,7 @@ const PERM_GROUPS = [
     ['seeSalaries','الرواتب','رؤية وتعديل رواتب الموظفين'],
     ['manageClients','العملاء والباقات والعقود','إضافة وحذف العملاء وتغيير الباقات والأسعار والخدمات'],
     ['manageHR','الموارد البشرية','ملفات الموظفين والإجازات ونقاط KPI والتوظيف وأهداف المبيعات'],
-    ['approveDiscount','اعتماد الخصومات','طلبات الخصم والخصم الإضافي وقاعدة 2/5/30'],
+    ['approveDiscount','اعتماد الخصومات','طلبات الخصم والخصم الإضافي وخصم الدفع المبكر والاستثناء من الإيقاف'],
     ['approveExpense','اعتماد المصاريف والإعدادات المالية','الأسعار والعروض والميزانية وإقفال الشهر'],
     ['approveBonus','اعتماد المكافآت','المكافآت الربع سنوية']]},
 ];
@@ -961,11 +961,13 @@ const ESCALATION_HOURS = {backup:6, manager:12, ticket:24, risk:48};
 
 /* ===== Billing & Collection (2 / 5 / 30) ===== */
 const BILLING = {
-  earlyDays:2, earlyPct:0.10,      // paid within first 2 days of due -> 10%
-  midDays:5,  midPct:0.05,         // days 3-5 -> 5%
-  riskDay:10,                      // after day 10 -> payment hold / escalation
+  issueDaysBefore:5,               // invoice + payment link go out 5 days before the client's month starts
+  earlyDays:2, earlyPct:0.10,      // paid within 2 days of the invoice -> 10%
+  midPct:0.05,                     // paid after that but before the month starts -> 5%
+                                   // the month's first day unpaid -> late, no discount, automatic stop (no grace days)
   noDiscountPackages:['basic'],    // Basic (350) excluded from renewal discounts
   currency:'د.ك',
+  ruleName:'خصم الدفع المبكر',
 };
 const PAYMENT_STATUSES = ['غير مدفوعة','مدفوعة','متأخرة','معلّقة (Hold)','ملغاة'];
 /* ===== Discount requests (Sales -> CEO) ===== */
@@ -993,24 +995,30 @@ function pkgPrice(key){
 function pkgPriceLabel(key){ const v=pkgPrice(key); return v? v+' '+BILLING.currency : 'السعر حسب الاتفاق'; }
 function monthStart(month){ const [y,m]=month.split('-').map(Number); return new Date(y, m-1, 1); }
 /* day index since due date (due = 1st of month). 0 = due day itself */
-function daysSinceDue(inv){ const due = inv.dueDate ? new Date(inv.dueDate+'T00:00:00') : monthStart(inv.month); return Math.floor((Date.now() - due.getTime())/86400000); }
+function asDay(x){ if(x && typeof x==='string' && x.length===10) return new Date(x+'T12:00:00'); return x ? new Date(x) : new Date(); }
+function dayFloor(x){ const d=asDay(x); d.setHours(0,0,0,0); return d; }
+function invDueDate(inv){ return inv.dueDate ? new Date(inv.dueDate+'T00:00:00') : monthStart(inv.month); }
+/* day index since due date (due = 1st of month). 0 = due day itself, negative = days before it */
+function daysSinceDue(inv, asOf){ return Math.floor((asDay(asOf).getTime() - invDueDate(inv).getTime())/86400000); }
+function daysSinceIssue(inv, asOf){ const s=inv.issuedAt||inv.createdAt; if(!s) return 0; return Math.floor((asDay(asOf).getTime() - dayFloor(s).getTime())/86400000); }
+function invIssueText(inv){ const s=inv.issuedAt||inv.createdAt; return s? dayFloor(s).toLocaleDateString('ar-KW-u-nu-latn') : '—'; }
 function invDueText(inv){ return inv.dueDate ? inv.dueDate.split('-').reverse().join('/') : ('1/'+inv.month.slice(5)+'/'+inv.month.slice(0,4)); }
 function bundleOf(inv){ return inv && inv.bundleId ? STATE.invoices.filter(i=>i.bundleId===inv.bundleId && i.status!=='ملغاة').sort((a,b)=>a.month.localeCompare(b.month)) : null; }
 function bundleNote(inv){ if(!inv || !inv.bundleId) return ''; const b=bundleOf(inv)||[]; return `ضمن ${inv.priceLabel||'عرض'} (${(inv.bundleIdx||0)+1}/${inv.bundleSize||b.length}) — المجموع ${inv.bundleTotal} ${BILLING.currency} يُدفع مقدماً مرة وحدة`; }
-function discountTier(inv, client){
-  if(inv && inv.fixedPrice) return {pct:0, label:(inv.priceLabel||'سعر عرض ثابت')+' — لا تنطبق خصومات 2/5/30'};
-  if(client && client.applyRenewalDiscount===false) return {pct:0, label:'قاعدة 2/5/30 معطّلة لهذا العميل (قرار CEO)'};
+function discountTier(inv, client, asOf){
+  if(inv && inv.fixedPrice) return {pct:0, label:(inv.priceLabel||'سعر عرض ثابت')+' — لا ينطبق خصم الدفع المبكر'};
+  if(client && client.applyRenewalDiscount===false) return {pct:0, label:'خصم الدفع المبكر معطّل لهذا العميل (قرار CEO)'};
   if(client && BILLING.noDiscountPackages.includes(client.package)) return {pct:0, label:'لا خصم (باقة Basic)'};
   if(inv.firstMonth) return {pct:0, label:'لا خصم (أول شهر للعميل)'};
-  const d = daysSinceDue(inv);
-  if(d < BILLING.earlyDays) return {pct:BILLING.earlyPct, label:'خصم 10% (الدفع خلال أول يومين)'};
-  if(d < BILLING.midDays)  return {pct:BILLING.midPct,  label:'خصم 5% (الدفع من اليوم 3 إلى 5)'};
-  return {pct:0, label:'انتهت فترة الخصم — المبلغ كامل'};
+  const d = daysSinceDue(inv, asOf);
+  if(d >= 0) return {pct:0, label:'بعد بداية الشهر — المبلغ كامل بلا خصم'};
+  if(daysSinceIssue(inv, asOf) < BILLING.earlyDays) return {pct:BILLING.earlyPct, label:'خصم 10% (الدفع خلال يومين من الفاتورة)'};
+  return {pct:BILLING.midPct, label:'خصم 5% (الدفع قبل بداية الشهر)'};
 }
-function invoiceAmounts(inv){
+function invoiceAmounts(inv, asOf){
   const c = STATE.clients.find(x=>x.id===inv.clientId);
   const base = inv.baseAmount!=null ? inv.baseAmount : pkgPrice(c?c.package:'basic');
-  const tier = inv.paidAt ? {pct:(inv.appliedDiscountPct||0), label:inv.appliedDiscountLabel||''} : discountTier(inv, c);
+  const tier = inv.paidAt ? {pct:(inv.appliedDiscountPct||0), label:inv.appliedDiscountLabel||''} : discountTier(inv, c, asOf);
   const manual = inv.ceoDiscountPct || 0;
   const pct = Math.max(tier.pct, manual);
   const discount = Math.round(base*pct*100)/100;
@@ -1023,7 +1031,7 @@ function clientPaymentState(clientId){
   const d = daysSinceDue(inv);
   if(inv.status==='مدفوعة') return {status:'مدفوعة', overdue:0, inv};
   if(inv.status==='معلّقة (Hold)') return {status:'معلّقة (Hold)', overdue:d, inv};
-  return {status: d>0?'متأخرة':'غير مدفوعة', overdue: Math.max(0,d), inv};
+  return {status: d>=0?'متأخرة':'غير مدفوعة', overdue: Math.max(0,d+1), inv};
 }
 
 /* ===== Message Templates (editable) ===== */
@@ -1305,10 +1313,16 @@ function convertCommentToTask(commentId){
 function setActiveCommentStage(key){ STATE.activeCommentStage = key; render(); }
 
 /* ===== Billing actions ===== */
+/* the months a client should already have an invoice for: this month, plus next month from 5 days before it starts */
+function invoiceMonthsFor(c){
+  const cur = curMonth(), nxt = monthAdd(cur, 1), ct = c.contract;
+  const due = (ct && nxt===ct.startMonth && ct.start) ? new Date(ct.start+'T00:00:00') : monthStart(nxt);
+  return Math.round((due - dayFloor())/86400000) <= BILLING.issueDaysBefore ? [cur, nxt] : [cur];
+}
+function adsBilledByAgency(){ return !!(STATE.finSettings && STATE.finSettings.adBudgetBilling==='agency'); }
 function autoGenerateInvoices(){
-  const month = today().slice(0,7);
   let changed = false;
-  STATE.clients.forEach(c=>{
+  STATE.clients.forEach(c=>{ invoiceMonthsFor(c).forEach(month=>{
     const ct = c.contract;
     if(ct && ct.startMonth && month < ct.startMonth) return;                 /* contract starts later */
     if(ct && ct.offer && createOfferBundle(c)) changed = true;               /* prepaid offer: one payment, spread over its months */
@@ -1316,14 +1330,20 @@ function autoGenerateInvoices(){
       const price = clientMonthlyPrice(c);
       if(price>0){
         const first = ct ? month===ct.startMonth : (c.currentCycleMonth===month && c.cycleType==='initial');
+        const dl = first ? dealForClient(c) : null;
+        if(dl && dl.payment && dl.payment.status==='مدفوع' && !dl.payment.usedBy && !(ct && ct.offer)){
+          const inv = {id:uid('inv'), clientId:c.id, month, type:'agency', baseAmount:dl.payment.amount, status:'مدفوعة', firstMonth:true, firstPayment:true, dueDate:(ct&&ct.start)||undefined,
+            paidAt:nowIso(), paidOn:dl.payment.paidOn, receiptLink:'', paymentLink:dl.payment.link||'', ceoDiscountPct:0, appliedDiscountPct:0, appliedDiscountLabel:'مدفوعة مع توقيع العقد', lateReason:'', createdAt:nowIso(), issuedAt:nowIso(), ledgerId:dl.payment.ledgerId||null, dealId:dl.id};
+          STATE.invoices.push(inv); dl.payment.usedBy=inv.id; dl.clientId=c.id; dl.status='active'; saveBiz('deals'); changed=true; return;
+        }
         STATE.invoices.push({id:uid('inv'), clientId:c.id, month, type:'agency', baseAmount:price,
           status:'غير مدفوعة', firstMonth:first, firstPayment: !!(ct && month===ct.startMonth), dueDate: (ct && month===ct.startMonth) ? ct.start : undefined,
-          paidAt:null, receiptLink:'', ceoDiscountPct:0, appliedDiscountPct:0, appliedDiscountLabel:'', lateReason:'', createdAt:nowIso()});
+          paidAt:null, receiptLink:'', paymentLink:'', ceoDiscountPct:0, appliedDiscountPct:0, appliedDiscountLabel:'', lateReason:'', createdAt:nowIso(), issuedAt:nowIso()});
         changed = true;
       } else notifyOnce(c.id, ['marketing_manager'], `لم تُصدر فاتورة ${month} لـ ${c.company}: السعر الشهري غير محدد — حدده من «العقد والخدمات».`);
     }
-    // separate ad-budget invoice (never part of agency revenue / discounts)
-    if(c.adBudget>0 && !STATE.invoices.some(i=>i.clientId===c.id && i.month===month && i.type==='ads')){
+    // ad budgets are paid by the client straight from their own card to Meta — no invoice unless the CEO switches it back
+    if(adsBilledByAgency() && c.adBudget>0 && !STATE.invoices.some(i=>i.clientId===c.id && i.month===month && i.type==='ads')){
       STATE.invoices.push({id:uid('inv'), clientId:c.id, month, type:'ads', baseAmount:c.adBudget, status:'غير مدفوعة', firstMonth:false, paidAt:null, receiptLink:'', ceoDiscountPct:0, createdAt:nowIso()});
       changed = true;
     }
@@ -1331,7 +1351,7 @@ function autoGenerateInvoices(){
       notifyOnce(c.id, ['marketing_manager'], `${ct.offer.label} لـ ${c.company} ينتهي هذا الشهر — بعده: ${clientMonthlyPrice(c)? clientMonthlyPrice(c)+' '+BILLING.currency+' شهرياً':'السعر غير محدد بعد'}. جهّز التجديد.`);
       notifyOnce(c.id, [c.assigned.account_manager?'account_manager':'media_buyer'], `عرض ${c.company} ينتهي هذا الشهر — نسّق مع الإدارة قبل نهاية الشهر لتجديد الاشتراك.`);
     }
-  });
+  }); });
   if(syncExtraInvoices()) changed = true;
   if(changed){ saveInvoices(); }
 }
@@ -1339,13 +1359,15 @@ function notifyOnce(clientId, targets, message){
   if(STATE.notifications.some(n=>n.clientId===clientId && n.message===message)) return;
   pushNotification(clientId, targets, message);
 }
-function markInvoicePaid(id){
+function markInvoicePaid(id, paidOn, account){
   const inv = STATE.invoices.find(x=>x.id===id); if(!inv) return;
-  const a = invoiceAmounts(inv);
+  if(paidOn && paidOn>today()){ alert('تاريخ وصول الدفع ما يصير يكون بالمستقبل.'); return; }
+  const a = invoiceAmounts(inv, paidOn||undefined);
   inv.appliedDiscountPct = a.pct; inv.appliedDiscountLabel = a.label;
-  inv.status='مدفوعة'; inv.paidAt=nowIso();
+  inv.status='مدفوعة'; inv.paidAt=nowIso(); inv.paidOn = paidOn || today();
   const c = STATE.clients.find(x=>x.id===inv.clientId);
-  if(c && c.paymentHold && inv.type!=='extra'){ c.paymentHold=false; saveClients(); }
+  if(c && c.paymentHold && inv.type==='agency' && !clientDueUnpaid(c.id).length) liftHold(c, `تأكيد دفع فاتورة ${inv.month}`);
+  if(typeof ledgerFromInvoice==='function') ledgerFromInvoice(inv, account);
   if(inv.type==='extra') activateExtra(inv.extraId, inv.paidAt);
   if(inv.bundleId) STATE.invoices.filter(i=>i.bundleId===inv.bundleId && i.id!==inv.id && !['مدفوعة','ملغاة'].includes(i.status)).forEach(i=>{ const b=invoiceAmounts(i); i.appliedDiscountPct=b.pct; i.appliedDiscountLabel=b.label; i.status='مدفوعة'; i.paidAt=inv.paidAt; });
   logAudit(inv.clientId, 'تأكيد دفع فاتورة', inv.bundleId ? `${inv.priceLabel||'عرض'} — ${(bundleOf(inv)||[]).reduce((t,i)=>t+invoiceAmounts(i).total,0)} ${BILLING.currency} عن ${inv.bundleSize} شهور` : `${inv.type==='ads'?'ميزانية إعلانات':(inv.type==='extra'?'خدمة إضافية':'رسوم الوكالة')} — ${a.total} ${BILLING.currency} (${a.label})`);
@@ -1358,7 +1380,7 @@ function setInvoiceAmount(id, val){ const i=STATE.invoices.find(x=>x.id===id); i
 function cancelInvoice(id){ const i=STATE.invoices.find(x=>x.id===id); if(i){ const grp = i.bundleId ? STATE.invoices.filter(x=>x.bundleId===i.bundleId && x.status!=='مدفوعة') : [i]; grp.forEach(x=>x.status='ملغاة'); saveInvoices(); logAudit(i.clientId,'إلغاء فاتورة', i.bundleId?'كامل فواتير العرض':''); render(); } }
 function applyCeoDiscount(id){ if(!can('approveDiscount')){ alert('الخصم الاستثنائي من صلاحية الرئيس التنفيذي فقط.'); return; }
   const inv = STATE.invoices.find(x=>x.id===id); if(!inv) return;
-  const v = window.prompt('نسبة الخصم الاستثنائي % (صلاحية CEO فقط — بعد اليوم الخامس):','10');
+  const v = window.prompt('نسبة الخصم الاستثنائي % (صلاحية CEO فقط):','10');
   if(v===null) return;
   const pct = (parseFloat(v)||0)/100;
   inv.ceoDiscountPct = pct;
@@ -1800,35 +1822,100 @@ function decideDiscountRequest(id, decision){ if(!can('approveDiscount')){ alert
   }
   saveDiscounts(); render();
 }
-function toggleRenewalDiscount(clientId){ if(!can('toggleBillingRule')){ alert('تفعيل/إيقاف 2/5/30 من صلاحية الرئيس التنفيذي فقط.'); return; }
+function toggleRenewalDiscount(clientId){ if(!can('toggleBillingRule')){ alert('تفعيل/إيقاف خصم الدفع المبكر من صلاحية الرئيس التنفيذي فقط.'); return; }
   const c = STATE.clients.find(x=>x.id===clientId); if(!c) return;
   c.applyRenewalDiscount = !c.applyRenewalDiscount;
-  logAudit(clientId, c.applyRenewalDiscount?'تفعيل قاعدة 2/5/30':'إيقاف قاعدة 2/5/30', 'قرار CEO');
-  pushNotification(clientId, ['marketing_manager'], `تم ${c.applyRenewalDiscount?'تفعيل':'إيقاف'} خصومات التجديد 2/5/30 لعميل ${c.company}.`);
+  logAudit(clientId, c.applyRenewalDiscount?'تفعيل خصم الدفع المبكر':'إيقاف خصم الدفع المبكر', 'قرار CEO');
+  pushNotification(clientId, ['marketing_manager'], `تم ${c.applyRenewalDiscount?'تفعيل':'إيقاف'} خصم الدفع المبكر (10% / 5%) لعميل ${c.company}.`);
   saveClients(); render();
+}
+/* agency invoices whose month has started and are still unpaid */
+function clientDueUnpaid(clientId){ return STATE.invoices.filter(i=>i.clientId===clientId && i.type==='agency' && !['مدفوعة','ملغاة'].includes(i.status) && !(i.bundleIdx>0) && daysSinceDue(i)>=0 && i.month>=strictCollectionFrom()); }
+function strictCollectionFrom(){ return (STATE.finSettings && STATE.finSettings.strictCollectionFrom) || '2027-01'; }
+function holdExceptionActive(c){ const e=c&&c.holdException; return !!(e && e.until && e.until>=today()); }
+function holdTeamRoles(c){ return ['account_manager','media_buyer','designer','video_editor','photographer'].filter(r=>c.assigned && c.assigned[r]); }
+function holdNotice(c){ if(!c || !c.paymentHold) return '';
+  if(STATE.view==='client' || STATE.currentRole==='client') return 'الخدمة موقوفة مؤقتاً لحين تأكيد الدفع — ترجع فوراً بعد وصول الدفعة.';
+  return can('seePayments') ? `العميل موقوف${c.holdAuto?' تلقائياً':''} لعدم سداد ${c.holdMonth?('فاتورة '+c.holdMonth):'الفاتورة'} — يرجع الشغل تلقائياً بعد تأكيد الدفع أو باستثناء مؤقت من الـ CEO.` : 'الخدمة موقوفة إدارياً لهذا العميل — انتظر إشعار إعادة التفعيل.'; }
+/* the paid month already in progress can be finished; the unpaid month cannot */
+function holdBlocksStage(c){ return !!(c && c.paymentHold && (!c.holdMonth || (c.currentCycleMonth||'') >= c.holdMonth)); }
+function setHold(c, inv, auto){
+  c.paymentHold = true; c.holdAuto = !!auto; c.holdSince = nowIso(); c.holdMonth = inv ? inv.month : null;
+  const amt = inv ? invoiceAmounts(inv).total : 0;
+  logAudit(c.id, auto?'إيقاف تلقائي — عدم سداد':'إيقاف يدوي (Payment Hold)', inv? `فاتورة ${inv.month} — ${amt} ${BILLING.currency}` : '');
+  pushNotification(c.id, ['ceo'], `🚨 حرج: ${c.company} ${inv?`ما دفع فاتورة ${inv.month} (${amt} ${BILLING.currency})`:'موقوف يدوياً'}. ${auto?'تم إيقاف الشغل تلقائياً':'الشغل موقوف'} — لا يبدأ شهر جديد ولا يُنشر شي لين يوصل الدفع. للاستثناء: الفوترة ← «استثناء مؤقت».`);
+  pushNotification(c.id, ['finance','marketing_manager'], `⛔ ${c.company} موقوف${auto?' تلقائياً':''} لعدم سداد ${inv?'فاتورة '+inv.month:'الفاتورة'}.`);
+  if(c.salesOwner) pushNotification(c.id, ['sales'], `⛔ ${c.company} موقوف لعدم سداد ${inv?'فاتورة '+inv.month:'الفاتورة'} — تابع التحصيل مع العميل اليوم.`, c.salesOwner);
+  const team = holdTeamRoles(c); if(team.length) pushNotification(c.id, team, `⛔ الخدمة موقوفة إدارياً لـ ${c.company} — لا تبدأ مهام شهر جديد ولا تنشر لين يوصلك إشعار إعادة التفعيل.`);
+  pushNotification(c.id, ['client'], `تم إيقاف الخدمة مؤقتاً لعدم وصول ${inv?'دفعة '+inv.month:'الدفعة'}. ترجع الخدمة فور تأكيد الدفع.`);
+}
+function liftHold(c, why){
+  c.paymentHold = false; c.holdAuto = false; c.holdMonth = null; c.holdSince = null;
+  logAudit(c.id, 'رجوع الخدمة', why||'');
+  pushNotification(c.id, ['ceo','finance'], `✅ ${c.company}: ${why||'رجعت الخدمة'} — رجع الشغل.`);
+  const team = holdTeamRoles(c); if(team.length) pushNotification(c.id, team, `✅ رجعت الخدمة لـ ${c.company} — كمّلوا الشغل حسب الخطة.`);
+  pushNotification(c.id, ['client'], 'تم تأكيد الدفع — رجعت الخدمة. شكراً لكم.');
+  saveClients();
 }
 function togglePaymentHold(clientId){
+  if(!can('manageInvoices')){ alert('الإيقاف وإعادة التفعيل من صلاحية «الفوترة والتحصيل».'); return; }
   const c = STATE.clients.find(x=>x.id===clientId); if(!c) return;
-  c.paymentHold = !c.paymentHold;
-  logAudit(clientId, c.paymentHold?'وضع العميل على Payment Hold':'إعادة تفعيل العميل بعد الدفع', '');
-  pushNotification(clientId, ['account_manager','marketing_manager'], c.paymentHold?`⛔ ${c.company} على Payment Hold — إيقاف النشر والحملات.`:`✅ تم إعادة تفعيل ${c.company} بعد الدفع.`);
-  saveClients(); render();
+  if(!c.paymentHold){ setHold(c, clientDueUnpaid(c.id)[0]||null, false); saveClients(); render(); return; }
+  if(clientDueUnpaid(c.id).length && !holdExceptionActive(c)){ alert('العميل عليه فاتورة بدأ شهرها وما انحسبت مدفوعة.\nأكّد الدفع (يرجع الشغل تلقائياً)، أو خلّ الـ CEO يعطي «استثناء مؤقت» بسبب وتاريخ.'); return; }
+  liftHold(c, 'إعادة تفعيل يدوية'); render();
+}
+function grantHoldException(clientId){
+  if(!can('approveDiscount')){ alert('الاستثناء المؤقت من صلاحية الرئيس التنفيذي فقط.'); return; }
+  const c = STATE.clients.find(x=>x.id===clientId); if(!c) return;
+  const until = (document.getElementById('hx-until-'+clientId)||{}).value||'', reason = ((document.getElementById('hx-reason-'+clientId)||{}).value||'').trim();
+  if(!until || until<today()){ alert('حدد تاريخ آخر يوم للاستثناء (اليوم أو بعده).'); return; }
+  if(!reason){ alert('اكتب سبب الاستثناء — يُحفظ في سجل التدقيق.'); return; }
+  c.holdException = {until, reason, by: STATE.currentMember?STATE.currentMember.name:'—', at: nowIso()};
+  logAudit(clientId, 'استثناء مؤقت من الإيقاف', `حتى ${until} — ${reason}`);
+  if(c.paymentHold) liftHold(c, `استثناء مؤقت حتى ${until}`); else saveClients();
+  pushNotification(clientId, ['finance','marketing_manager'], `استثناء مؤقت لـ ${c.company} حتى ${until} (السبب: ${reason}). إذا ما وصل الدفع يرجع الإيقاف تلقائياً بعده.`);
+  render();
+}
+function endHoldException(clientId){
+  if(!can('approveDiscount')) return;
+  const c = STATE.clients.find(x=>x.id===clientId); if(!c || !c.holdException) return;
+  logAudit(clientId, 'إلغاء الاستثناء المؤقت', c.holdException.reason||''); c.holdException = null; saveClients();
+  runPaymentChecks(); render();
 }
 function toggleVip(clientId){ const c=STATE.clients.find(x=>x.id===clientId); if(c){ c.vip=!c.vip; logAudit(clientId, c.vip?'تصنيف العميل VIP':'إزالة تصنيف VIP',''); saveClients(); render(); } }
-/* payment risk checks: daily reminders till day 10, then escalate */
+/* collection: invoice 5 days before the month → reminders → the month's first day unpaid = critical alert + automatic stop */
 function runPaymentChecks(){
+  let clientsChanged = false;
+  const tomorrow = [];
   STATE.invoices.filter(i=>i.type==='agency' && i.status!=='مدفوعة' && i.status!=='ملغاة' && !(i.bundleIdx>0)).forEach(inv=>{
     const c = STATE.clients.find(x=>x.id===inv.clientId); if(!c) return;
-    const d = daysSinceDue(inv);
+    const d = daysSinceDue(inv), due = invDueText(inv);
     inv.flags = inv.flags || {};
-    if(d>0 && d<=BILLING.riskDay && !inv.flags['rem'+d]){
-      pushNotification(c.id, ['client'], c.vip?`تذكير ودّي: فاتورة ${inv.month} ما زالت غير مسددة. فريقكم المخصص جاهز لأي استفسار.`:`تذكير: فاتورة ${inv.month} مستحقة السداد.`);
-      inv.flags['rem'+d]=true;
+    const a = invoiceAmounts(inv), tier = discountTier(inv, c);
+    const link = inv.paymentLink ? ` رابط الدفع: ${inv.paymentLink}` : '';
+    if(d<0 && !inv.flags.issued){
+      pushNotification(c.id, ['client'], tier.pct>0
+        ? `فاتورة ${inv.month} صدرت: ${a.base} ${BILLING.currency}. ادفع خلال يومين وتحصل على خصم 10%، أو قبل ${due} بخصم 5%. إذا ما وصل الدفع قبل ${due} يتوقف الشغل تلقائياً.${link}`
+        : `فاتورة ${inv.month} صدرت: ${a.total} ${BILLING.currency}. آخر موعد للدفع قبل ${due} — بعدها يتوقف الشغل تلقائياً لين يوصل الدفع.${link}`);
+      inv.flags.issued = true;
     }
-    if(d>BILLING.riskDay && !inv.flags.escAm){ pushNotification(c.id, ['account_manager'], `⚠️ ${c.company} تجاوز اليوم ${BILLING.riskDay} بدون سداد — Payment Risk.`); inv.flags.escAm=true; }
-    if(d>BILLING.riskDay+1 && !inv.flags.escCeo){ pushNotification(c.id, ['marketing_manager'], `🚨 تصعيد للـ CEO: ${c.company} متأخر بالسداد ${d} يوم.`); inv.flags.escCeo=true; }
-    if(d>0) inv.status='متأخرة';
+    if(d===-2 && !inv.flags.rem2){ pushNotification(c.id, ['client'], `تذكير: باقي يومين على بداية شهر ${inv.month}. ادفع قبل ${due}${tier.pct>0?' واستفد من خصم 5%':''} عشان ما يتوقف الشغل.${link}`); inv.flags.rem2 = true; }
+    if(d===-1){
+      if(!inv.flags.rem1){ pushNotification(c.id, ['client'], `آخر تذكير: الشغل يتوقف تلقائياً بكرة (${due}) إذا ما وصل دفع فاتورة ${inv.month}.${link}`); inv.flags.rem1 = true; }
+      if(!inv.flags.ceoEve && !holdExceptionActive(c)){ tomorrow.push(c.company); inv.flags.ceoEve = true; }
+    }
+    if(d>=0){
+      inv.status = 'متأخرة';
+      if(inv.month < strictCollectionFrom()){                                   /* months before the start of the strict rule: alert only */
+        if(!inv.flags.oldLate){ pushNotification(c.id, ['ceo','finance'], `⚠️ ${c.company}: فاتورة ${inv.month} ما انحسبت مدفوعة — أكّدها إذا وصلت (الإيقاف التلقائي يبدأ من فواتير ${strictCollectionFrom()}).`); inv.flags.oldLate = true; }
+        return;
+      }
+      if(holdExceptionActive(c)) return;
+      if(!c.paymentHold){ setHold(c, inv, true); clientsChanged = true; }
+    }
   });
+  if(tomorrow.length) pushNotification(null, ['ceo'], `⚠️ يتوقفون بكرة إذا ما دفعوا اليوم: ${tomorrow.join('، ')}.`);
+  if(clientsChanged) saveClients();
   saveInvoices();
 }
 
@@ -1890,6 +1977,7 @@ function completeStage(clientId, completionInfo){
   const c = STATE.clients.find(x=>x.id===clientId); if(!c) return;
   const stage = currentStage(c); if(!stage) return;
   if(stageDone(c, stage)) return;
+  if(holdBlocksStage(c)){ alert('⛔ '+holdNotice(c)); return; }
   if(STATE.view==='admin' && !canActOnStage(c, stage)){ alert('لا تملك صلاحية إكمال هذه المرحلة — هي على مسؤولية '+roleLabelOrClient(stage.ownerRole)+'.'); return; }
   const od = overdueHours(c);
   const reasonNote = c.stageDelayNotes[stage.key];
@@ -2224,6 +2312,7 @@ function changeAccountManager(clientId){ if(!can('assignTeam')){ alert('تغيي
 function startNewMonthCycle(clientId){
   const c = STATE.clients.find(x=>x.id===clientId); if(!c) return;
   if(adsOnly(c)){ alert('هذا العميل «إدارة حملات فقط» — لا يوجد مسار محتوى شهري؛ المتابعة عبر إيقاع الحملات.'); return; }
+  if(c.paymentHold){ alert('⛔ ما يبدأ شهر جديد: '+holdNotice(c)); return; }
   c.monthlyHistory.push({month:c.currentCycleMonth, stageCompletion:c.stageCompletion, notes: c.notes.slice(0,5)});
   c.stageIndex = 1; // recurring cycle starts at strategy review, skipping client_intake
   c.stageChangedAt = nowIso();
@@ -2410,7 +2499,8 @@ async function loadAll(){
   try{ const kp = await appStore().get('agency_kpi', true); STATE.kpiEvents = JSON.parse(kp.value); }
   catch(e){ STATE.kpiEvents = []; await appStore().set('agency_kpi', JSON.stringify(STATE.kpiEvents), true); }
   /* ---- business layer (finance · ops · HR) ---- */
-  const BIZ_KEYS = {expenses:null, leaves:[], checkins:[], reviews:[], bonusRuns:{}, risks:[], accessGrants:[], surveys:[], closes:{}, capHistory:{}, finSettings:null, freelancerPaid:{}, jobs:[], candidates:[], churnLog:[], campaignChanges:[]};
+  const BIZ_KEYS = {expenses:null, leaves:[], checkins:[], reviews:[], bonusRuns:{}, risks:[], accessGrants:[], surveys:[], closes:{}, capHistory:{}, finSettings:null, freelancerPaid:{}, jobs:[], candidates:[], churnLog:[], campaignChanges:[],
+    ledger:[], bankLines:[], incentiveRuns:{}, incentives:[], deals:[], payrollRuns:{}};
   for(const k of Object.keys(BIZ_KEYS)){
     try{ const r = await appStore().get('agency_'+k, true); STATE[k] = JSON.parse(r.value); }
     catch(e){
@@ -2475,6 +2565,8 @@ async function loadAll(){
     if(!L || (STATE.currentRole && STATE.currentRole!=='client')) adsRhythmTick();
     if(!L || (STATE.currentRole && STATE.currentRole!=='client')) extrasTick();
     if(!L || can('manageLeads')){ checkLeadFollowups(); leadSlaSweep(); }
+    if(!L || can('approveExpense') || can('seePnL') || can('approveBonus')) financeTick();
+    if(!L || canDeals()) dealsTick();
   }catch(e){ console.warn('biz tick', e); }
   STATE.loaded = true; render();
 }
@@ -2880,7 +2972,7 @@ function renderOffersAdmin(){
       <div><span>الحالة</span>${ceo?`<button class="btn btn-sm ${o.active?'':'btn-ghost'}" onclick="setOffer(${i},'active', ${!o.active})">${o.active?'✅ فعّال':'موقوف'}</button>`:`<b>${o.active?'فعّال':'موقوف'}</b>`}</div>
     </div>`).join('')}
     <div class="ct-grid"><div><span>سعر باقة الديجيتال ماركتنج الشهري (بدون عرض)</span>${ceo?`<input type="number" min="0" value="${fin().packagePrices.digital??''}" placeholder="غير محدد" onchange="setFin('packagePrices.digital', this.value)"/>`:`<b>${pkgPriceLabel('digital')}</b>`}</div></div>
-    <p class="hint">العرض يُدفع مرة وحدة مقدماً، ويتوزّع على شهوره في الأرباح. خصومات 2/5/30 ما تنطبق عليه. الخصم الإضافي اختياري ومن صلاحية الرئيس التنفيذي.</p></div>`;
+    <p class="hint">العرض يُدفع مرة وحدة مقدماً، ويتوزّع على شهوره في الأرباح. خصم الدفع المبكر ما ينطبق عليه. الخصم الإضافي اختياري ومن صلاحية الرئيس التنفيذي.</p></div>`;
 }
 function setOffer(i, f, v){
   if(!can('approveExpense')){ alert('العروض من صلاحية الرئيس التنفيذي فقط.'); return; }
@@ -3472,9 +3564,9 @@ function leadSlaDue(ms){
   const cfg=leadCfg(), hm=t=>{ const [h,m]=String(t||'0:0').split(':').map(Number); return (h||0)*60+(m||0); };
   const sla=Math.max(1, Number(cfg.slaMinutes)||15), ws=hm(cfg.workStart), we=hm(cfg.workEnd), days=(cfg.workDays&&cfg.workDays.length?cfg.workDays:LEAD_DEFAULTS.workDays).map(Number);
   const local=new Date(ms+180*60000);
-  for(let add=0; add<8; add++){
+  for(let add=0; add<30; add++){
     const day=new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()+add));
-    if(!days.includes(day.getUTCDay())) continue;
+    if(!days.includes(day.getUTCDay()) || isHoliday(day.toISOString().slice(0,10))) continue;
     const ds=day.getTime()+ws*60000, de=day.getTime()+we*60000, now=local.getTime(); let st;
     if(add===0){ if(now>=de) continue; st=Math.max(now, ds); } else st=ds;
     return new Date(st+sla*60000-180*60000).toISOString();
@@ -3903,7 +3995,7 @@ function salesDiscountBlock(){
     <div class="stat-card ${needFollowUp.length?'risk':''}"><div class="num">${needFollowUp.length}</div><div class="lbl">عملاء يحتاجون متابعة دفع</div></div>
   </div>
   ${mine.length?`<div class="card"><h3>طلبات الخصم التي قدمتها</h3>${mine.map(r=>{const c=STATE.clients.find(x=>x.id===r.clientId);return `<div style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px; flex-wrap:wrap; gap:6px;"><span><b>${c?esc(c.company):'—'}</b> — ${r.value}${r.type==='نسبة مئوية %'?'%':' '+BILLING.currency} · ${esc(r.occurrence)}${r.ceoNote?` <span style="color:var(--text-mute);">· ملاحظة CEO: ${esc(r.ceoNote)}</span>`:''}</span><span class="badge ${r.status==='Approved'?'client-visible':(r.status==='Rejected'?'risk':'internal')}">${r.status}</span></div>`;}).join('')}</div>`:''}
-  <div class="card"><h3>حالة دفع العملاء</h3>${STATE.clients.length===0?`<div class="empty">لا يوجد عملاء</div>`:STATE.clients.map(c=>{const ps=clientPaymentState(c.id);const hasDisc=withDiscounts.some(x=>x.id===c.id);return `<div style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px; flex-wrap:wrap; gap:6px;"><span><b>${esc(c.company)}</b>${hasDisc?' <span class="badge internal">خصم معتمد</span>':''}${c.applyRenewalDiscount===false?' <span class="badge risk">2/5/30 معطّلة</span>':''}</span><span class="badge ${ps.status==='مدفوعة'?'client-visible':(ps.status==='متأخرة'?'risk':'internal')}">${ps.status}${ps.overdue?` (${ps.overdue} يوم)`:''}</span></div>`;}).join('')}</div>`;
+  <div class="card"><h3>حالة دفع العملاء</h3>${STATE.clients.length===0?`<div class="empty">لا يوجد عملاء</div>`:STATE.clients.map(c=>{const ps=clientPaymentState(c.id);const hasDisc=withDiscounts.some(x=>x.id===c.id);return `<div style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px; flex-wrap:wrap; gap:6px;"><span><b>${esc(c.company)}</b>${hasDisc?' <span class="badge internal">خصم معتمد</span>':''}${c.applyRenewalDiscount===false?' <span class="badge risk">خصم مبكر معطّل</span>':''}</span><span class="badge ${ps.status==='مدفوعة'?'client-visible':(ps.status==='متأخرة'?'risk':'internal')}">${ps.status}${ps.overdue?` (${ps.overdue} يوم)`:''}</span></div>`;}).join('')}</div>`;
 }
 /* ---- the sales dashboard ---- */
 function renderSales(){
@@ -3918,7 +4010,7 @@ function renderSales(){
   const wonM=L.filter(l=>l.stage==='تم البيع' && (l.wonAt||'').slice(0,7)===curMonth());
   const createdM=L.filter(l=>(l.createdAt||'').slice(0,7)===curMonth() && l.firstContactAt);
   const avgResp=createdM.length? Math.round(createdM.reduce((a,l)=>a+Math.max(0,(Date.parse(l.firstContactAt)-Date.parse(l.createdAt))/60000),0)/createdM.length) : null;
-  const tabs=[{key:'today', label:'🔥 اليوم', badge:(waiting.length+due.length)||''},{key:'board', label:'🗂️ الحالات'},{key:'all', label:'📋 الكل'},{key:'kpi', label:'🎯 الأداء والمصادر'}, isAdmin()&&{key:'setup', label:'🔌 الربط والتوزيع'}].filter(Boolean);
+  const tabs=[{key:'today', label:'🔥 اليوم', badge:(waiting.length+due.length)||''},{key:'board', label:'🗂️ الحالات'},{key:'all', label:'📋 الكل'},{key:'kpi', label:'🎯 الأداء والمصادر'}, canDeals()&&{key:'deals', label:'💼 العروض والعقود', badge:(STATE.deals||[]).filter(d=>(!isSales||d.ownerId===STATE.currentMemberId) && (d.status==='signed' || (d.payment&&['فشل','متأخر'].includes(d.payment.status)))).length||''}, isAdmin()&&{key:'setup', label:'🔌 الربط والتوزيع'}].filter(Boolean);
   let cur=getSubTab('sales','today'); if(!tabs.some(t=>t.key===cur)){ cur='today'; STATE.subTab.sales='today'; }
   const scope = STATE.currentMemberId && (isSales || leadSalesPeople().some(m=>m.id===STATE.currentMemberId)) ? `<div class="lead-scope"><button class="chip-btn ${STATE.leadScope==='mine'?'on':''}" onclick="leadScope('mine')">عملائي</button><button class="chip-btn ${STATE.leadScope!=='mine'?'on':''}" onclick="leadScope('all')">الكل</button></div>` : '';
   const head=`<div class="page-head"><div><h2>المبيعات — العملاء المحتملين</h2><div class="sub">من الإعلان لحد إغلاق الصفقة: تواصل بسرعة، وكل عميل محتمل له خطوة جاية وتاريخ</div></div>${scope}</div>
@@ -3930,6 +4022,7 @@ function renderSales(){
   else if(cur==='all') body=renderLeadsAll(L);
   else if(cur==='kpi') body=renderSalesCapacityBanner()+renderSalesKpiCard()+renderLeadsStatusCard()+renderLeadsSpeedCard()+renderLeadsLossCard()+renderSourcesCard();
   else if(cur==='setup') body=renderLeadsSetup();
+  else if(cur==='deals') body=renderDealsTab();
   return head+subTabsBar('sales', tabs)+body;
 }
 function leadNewForm(){
@@ -4042,7 +4135,8 @@ function leadBody(l, wa, open){
     <div class="field"><label>موعد المتابعة *</label><input type="date" id="la-date-${id}" min="${today()}" value="${l.firstContactAt&&l.nextFollowUp&&l.nextFollowUp>today()?l.nextFollowUp:''}"/></div></div>
     <div id="la-track-${id}"></div>
     <button class="btn btn-sm" style="margin-top:8px;" onclick="logLeadActivity('${id}')">✔ سجّل</button>` : (l.stage==='تم البيع'?`<div class="gate-box" style="margin-top:10px;">🎉 تم البيع ${l.wonAt?kwDay(l.wonAt):''}${l.clientId?` — مضاف كعميل: <b>${esc((STATE.clients.find(c=>c.id===l.clientId)||{}).company||'')}</b>`:(can('manageClients')?` — <button class="btn btn-sm" onclick="leadToClient('${id}')">➕ أضفه كعميل الآن</button>`:' — بانتظار إضافته كعميل من الإدارة')}</div>`:(l.stage==='ضائع'?`<div class="notice-box">${st.i} ${esc(st.s)}: ${esc(l.lossCategory||'')} — ${esc(l.lossReason||'')}<div class="hint" style="margin-top:4px;">رجع يتواصل؟ غيّر «حالة العميل» فوق وينفتح من جديد.</div></div>`:''));
-  const notes=`<div class="field" style="margin-top:10px;"><label>ملاحظات</label><textarea rows="2" onchange="setLeadField('${id}','notes', this.value)">${esc(l.notes||'')}</textarea></div>`;
+  const hasDeal=(STATE.deals||[]).some(d=>d.leadId===l.id && d.status!=='lost');
+  const notes=`${canDeals() && !l.archived && (open || hasDeal)?`<div style="margin-top:8px;"><button class="btn btn-sm btn-ghost" onclick="newDealFromLead('${id}')">💼 ${hasDeal?'فتح العرض والعقد':'عرض سعر + عقد'}</button></div>`:''}<div class="field" style="margin-top:10px;"><label>ملاحظات</label><textarea rows="2" onchange="setLeadField('${id}','notes', this.value)">${esc(l.notes||'')}</textarea></div>`;
   const timeline = (acts.length||(l.history||[]).length>1||(l.statusHistory||[]).length) ? `<div class="nc-group">السجل</div><div class="lead-tl">${acts.slice(0,30).map(a=>`<div><b>${kwDay(a.at)} ${kwClock(a.at)}</b> · ${esc(a.type)} · ${esc((LEAD_OUTCOMES.find(o=>o.k===a.outcome)||{}).l||a.outcome)}${a.objection?' · اعتراض: '+esc((LEAD_OBJECTIONS.find(o=>o.k===a.objection)||{}).l||''):''}${a.byName?' · '+esc(a.byName):''}${a.note?`<div class="lead-note">${esc(a.note)}</div>`:''}</div>`).join('')}
     ${(l.statusHistory||[]).slice().reverse().slice(0,15).map(h=>`<div class="lead-st">● الحالة: ${esc(h.s)} — ${kwDay(h.at)}${h.by?' · '+esc(h.by):''}</div>`).join('')}
     ${(l.history||[]).slice(1).reverse().slice(0,15).map(h=>`<div class="lead-st">↪ ${esc(h.stage)} — ${kwDay(h.at)}</div>`).join('')}</div>` : '';
@@ -4091,7 +4185,8 @@ function renderLeadsSetup(){
       <div class="field"><label>«ساكت» بعد (يوم بدون تواصل)</label><input type="number" min="1" value="${c.quietDays}" onchange="setLeadSetting('quietDays', this.value)"/></div>
       <div class="field"><label>«علقان» بعد (يوم بنفس المرحلة)</label><input type="number" min="1" value="${c.stuckDays}" onchange="setLeadSetting('stuckDays', this.value)"/></div></div>
     <div class="nc-group">أيام الدوام</div><div class="lead-qual">${DAYS.map((d,i)=>`<label class="qa-check"><input type="checkbox" ${c.workDays.includes(i)?'checked':''} onchange="setLeadSetting('workDays', ${i})"/> ${d}</label>`).join('')}</div>
-    <p class="hint">العميل المحتمل اللي يوصل بعد الدوام أو بيوم عطلة، وقت الرد يبدأ من أول الدوام الجاي. ${c.assignMode==='kpi'?'«الأعلى KPI» = نفس KPI المبيعات اللي يحدد المكافأة؛ عند التعادل: KPI الشهر الماضي ثم الأقل انشغالاً. موظف المبيعات الموقوف أو في إجازة ما ينعطى.':''}</p></div>
+    <p class="hint">العميل المحتمل اللي يوصل بعد الدوام أو بيوم عطلة (أسبوعية أو رسمية)، وقت الرد يبدأ من أول الدوام الجاي. ${c.assignMode==='kpi'?'«الأعلى KPI» = نفس KPI المبيعات اللي يحدد المكافأة؛ عند التعادل: KPI الشهر الماضي ثم الأقل انشغالاً. موظف المبيعات الموقوف أو في إجازة ما ينعطى.':''}</p></div>
+  ${renderHolidaysCard()}
   ${live? window.renderLeadIntegration() : `<div class="card"><h3>🔌 ربط إعلانات ميتا وGoogle Sheets</h3><p class="hint" style="margin-top:0;">الربط الحقيقي يشتغل في النسخة الحية (portal.gorillasagency.com). هنا تقدر تجرب شكل وصول العميل المحتمل:</p><button class="btn btn-sm" onclick="demoSampleLead()">📤 إرسال عميل محتمل تجريبي</button></div>`}`;
 }
 
@@ -4227,7 +4322,7 @@ function renderClients(){
       ${(()=>{ const ex=(STATE.extras||[]).filter(x=>x.clientId===c.id), open=ex.filter(x=>x.status==='awaiting_payment'||x.status==='in_progress').length, late=ex.filter(extraLate).length;
         return fold('ex-'+c.id, '🧩 خدمات إضافية (خارج الباقة)'+(open?` — ${open} مفتوحة`:'')+(late?` · ${late} متأخرة`:''), renderClientExtras(c)); })()}
       ${(can('manageClients')||can('assignTeam'))?fold('cs-'+c.id, can('manageClients')?'إعدادات العميل والفريق':'توزيع الفريق على العميل',`<div class="assign-grid">
-        ${can('manageClients')?`<div><label>خصم التجديد 2/5/30 (قرار CEO)</label><div style="padding-top:4px;"><span class="badge ${c.applyRenewalDiscount!==false?'client-visible':'risk'}">${c.applyRenewalDiscount!==false?'مفعّلة':'معطّلة'}</span> <button class="btn btn-sm btn-ghost" onclick="toggleRenewalDiscount('${c.id}')">${c.applyRenewalDiscount!==false?'إيقاف':'تفعيل'}</button></div></div>
+        ${can('manageClients')?`<div><label>خصم الدفع المبكر 10% / 5% (قرار CEO)</label><div style="padding-top:4px;"><span class="badge ${c.applyRenewalDiscount!==false?'client-visible':'risk'}">${c.applyRenewalDiscount!==false?'مفعّلة':'معطّلة'}</span> <button class="btn btn-sm btn-ghost" onclick="toggleRenewalDiscount('${c.id}')">${c.applyRenewalDiscount!==false?'إيقاف':'تفعيل'}</button></div></div>
         <div><label>ميزانية الإعلانات الشهرية (${BILLING.currency}) — فاتورة منفصلة</label><input type="number" value="${c.adBudget||0}" onchange="setClientAdBudget('${c.id}', this.value)" style="width:100%; padding:8px 10px; border-radius:8px; border:1.5px solid var(--line); font-size:13px;"/></div>
         <div><label>نوع الخدمة</label><select onchange="setClientService('${c.id}', this.value)" ${isDigital(c)?'disabled title="باقة الديجيتال = إدارة حملات فقط"':''}>${Object.entries(SERVICES).map(([k,v])=>`<option value="${k}" ${(c.service||'social_media')===k?'selected':''}>${v}</option>`).join('')}</select></div>
         <div><label>الباقة (Package)</label><select onchange="setClientPackage('${c.id}', this.value)">${PACKAGE_KEYS.map(k=>`<option value="${k}" ${c.package===k?'selected':''}>${PACKAGES[k].label} — ${pkgPriceLabel(k)}</option>`).join('')}</select></div>`:''}
@@ -4441,7 +4536,7 @@ function renderWorkflowTab(c){
       </div>
     </div>`;
   } else {
-    currentCard = `<div class="current-stage-card g-green"><h3 style="margin:0;">✅ اكتملت جميع مراحل هذا الشهر</h3><p class="hint">يمكن بدء دورة الشهر القادم من تبويب «مركز القيادة» أو الزر أدناه.</p><button class="btn btn-sm" onclick="startNewMonthCycle('${c.id}')">▶️ بدء دورة الشهر الجديد</button></div>`;
+    currentCard = `<div class="current-stage-card g-green"><h3 style="margin:0;">✅ اكتملت جميع مراحل هذا الشهر</h3><p class="hint">يمكن بدء دورة الشهر القادم من تبويب «مركز القيادة» أو الزر أدناه.</p>${c.paymentHold?`<div class="risk-strip">⛔ ${esc(holdNotice(c))}</div>`:`<button class="btn btn-sm" onclick="startNewMonthCycle('${c.id}')">▶️ بدء دورة الشهر الجديد</button>`}</div>`;
   }
   const history = `<div class="stage-list">
     ${WORKFLOW_STAGES.map((s,i)=>{
@@ -5152,7 +5247,7 @@ function renderProfitability(nested){
   const rows = STATE.clients.map(c=>{
     const mins = clientTotalMinutes(c);
     const timeCost = clientTimeCost(c);
-    /* discounts (auto 2/5/30 + CEO exceptional + approved Sales requests) reduce real revenue */
+    /* discounts (early payment 10/5 + CEO exceptional + approved Sales requests) reduce real revenue */
     const inv = STATE.invoices.find(i=>i.clientId===c.id && i.type==='agency' && i.month===month && i.status!=='ملغاة');
     const amt = inv ? invoiceAmounts(inv) : null;
     const discount = amt ? amt.discount : 0;
@@ -5166,7 +5261,7 @@ function renderProfitability(nested){
   const totalNet = totals.revenue - totals.timeCost - totals.extra;
   return `
   ${nested?'':`<div class="page-head"><div><h2>💰 تقرير الربحية</h2><div class="sub">لكل عميل: الإيراد − تكلفة الوقت المسجَّل − التكاليف الأخرى. مرئي للإدارة فقط.</div></div></div>`}
-  <div class="notice-box">تكلفة الوقت تُحسب تلقائياً من المؤقتات المسجلة على المهام × تكلفة الساعة لكل موظف. الإيراد هنا هو <b>الإيراد بعد الخصومات</b> (2/5/30 التلقائي + خصومات CEO + طلبات المبيعات المعتمدة). ميزانية الإعلانات لا تدخل لأنها ليست ربحاً للوكالة.${totals.discount>0?` <b style="color:var(--danger);">إجمالي الخصومات هذا الشهر: ${Math.round(totals.discount)} ${BILLING.currency}</b>`:''}</div>
+  <div class="notice-box">تكلفة الوقت تُحسب تلقائياً من المؤقتات المسجلة على المهام × تكلفة الساعة لكل موظف. الإيراد هنا هو <b>الإيراد بعد الخصومات</b> (خصم الدفع المبكر + خصومات CEO + طلبات المبيعات المعتمدة). ميزانية الإعلانات لا تدخل لأنها ليست ربحاً للوكالة.${totals.discount>0?` <b style="color:var(--danger);">إجمالي الخصومات هذا الشهر: ${Math.round(totals.discount)} ${BILLING.currency}</b>`:''}</div>
   <div class="grid-stats">
     <div class="stat-card"><div class="num">${Math.round(totals.revenue)}</div><div class="lbl">إجمالي الإيراد الشهري (د.ك)</div></div>
     <div class="stat-card"><div class="num">${Math.round(totals.timeCost)}</div><div class="lbl">تكلفة الوقت المسجَّل (د.ك)</div></div>
@@ -5342,7 +5437,7 @@ function renderFinance(){
       </div>`;}).join('')}
     ${decided.length?`<div class="section-title" style="margin-top:14px;">قرارات سابقة</div>${decided.map(r=>{const c=STATE.clients.find(x=>x.id===r.clientId);return `<div style="display:flex; justify-content:space-between; padding:7px 0; border-bottom:1px solid var(--line); font-size:12.5px;"><span><b>${c?esc(c.company):'—'}</b> — ${r.approvedValue!=null?r.approvedValue:r.value}${r.type==='نسبة مئوية %'?'%':''}</span><span class="badge ${r.status==='Approved'?'client-visible':'risk'}">${r.status}</span></div>`;}).join('')}`:''}
   </div>
-  <div class="card"><h3>🔀 حالة قاعدة 2/5/30 لكل عميل (CEO يتحكم · Finance يرى)</h3>
+  <div class="card"><h3>🔀 خصم الدفع المبكر لكل عميل (CEO يتحكم · Finance يرى)</h3>
     ${STATE.clients.map(c=>`<div style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px; flex-wrap:wrap; gap:6px;">
       <span><b>${esc(c.company)}</b> <span class="pkg-badge pkg-${c.package}">${PACKAGES[c.package].label}</span>${BILLING.noDiscountPackages.includes(c.package)?' <span class="badge internal">Basic — مستثناة أصلاً</span>':''}</span>
       <span><span class="badge ${c.applyRenewalDiscount!==false?'client-visible':'risk'}">${c.applyRenewalDiscount!==false?'مفعّلة':'معطّلة'}</span>
@@ -5350,13 +5445,13 @@ function renderFinance(){
     </div>`).join('')}
     ${disabled2530.length?`<p class="hint">معطّلة لدى ${disabled2530.length} عميل: ${disabled2530.map(c=>esc(c.company)).join('، ')}</p>`:''}
   </div>`;
-  return `${discountBlock}<div class="notice-box">قاعدة التحصيل 2/5/30: الدفع خلال أول يومين = خصم 10% · من اليوم 3-5 = خصم 5% · بعد اليوم الخامس المبلغ كامل تلقائياً. لا خصم على باقة Basic ولا في أول شهر للعميل. ميزانية الإعلانات فاتورة منفصلة ولا تدخل في الخصم ولا في إيراد الوكالة.</div>
+  return `${holdBoard()}${discountBlock}<div class="notice-box">قواعد التحصيل: الفاتورة ورابط الدفع يطلعون قبل الشهر بـ${BILLING.issueDaysBefore} أيام · الدفع خلال يومين من الفاتورة = خصم 10% · بعدها لين آخر يوم قبل الشهر = خصم 5% · <b>أول يوم بالشهر بدون دفع = تنبيه حرج للـ CEO + إيقاف الشغل تلقائياً</b>، ويرجع تلقائياً بعد تأكيد الدفع. لا خصم على Basic ولا أول شهر. ميزانية الإعلانات يدفعها العميل من بطاقته مباشرة لميتا — ما تمر على حساب الشركة.</div>
   <div class="grid-stats">
     <div class="stat-card ok"><div class="num">${Math.round(collected)}</div><div class="lbl">المحصّل فعلياً (${BILLING.currency})</div></div>
     <div class="stat-card"><div class="num">${Math.round(expected)}</div><div class="lbl">التحصيل المتوقع</div></div>
     <div class="stat-card ${overdue.length?'risk':''}"><div class="num">${overdue.length}</div><div class="lbl">فواتير متأخرة</div></div>
     <div class="stat-card"><div class="num">${Math.round(totalDisc)}</div><div class="lbl">إجمالي الخصومات الممنوحة</div></div>
-    <div class="stat-card"><div class="num">${Math.round(adInv.reduce((a,i)=>a+i.baseAmount,0))}</div><div class="lbl">ميزانيات إعلانات (منفصلة)</div></div>
+    ${adInv.length||adsBilledByAgency()?`<div class="stat-card"><div class="num">${Math.round(adInv.reduce((a,i)=>a+i.baseAmount,0))}</div><div class="lbl">ميزانيات إعلانات (منفصلة)</div></div>`:''}
   </div>
   ${myRole()==='sales'?'':renderFinanceExtras()}
   <div class="section-title">فواتير رسوم الوكالة <span class="count">${agency.length}</span></div>
@@ -5364,19 +5459,21 @@ function renderFinance(){
     const c = STATE.clients.find(x=>x.id===inv.clientId); const a = invoiceAmounts(inv); const d = daysSinceDue(inv);
     return `<div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-        <div><b>${c?esc(c.company):'—'}</b> <span class="pkg-badge pkg-${c?c.package:'basic'}">${c?PACKAGES[c.package].label:''}</span> ${c&&c.vip?'<span class="badge internal">VIP</span>':''} ${c&&c.paymentHold?'<span class="badge risk">Payment Hold</span>':''}<br/><span class="mono" style="font-size:11px; color:var(--text-mute);">فاتورة ${inv.month} · مستحقة من ${invDueText(inv)} ${d>0&&inv.status!=='مدفوعة'?('· متأخرة '+d+' يوم'):''}</span>${inv.bundleId?`<br/><span class="badge internal">🎁 ${esc(bundleNote(inv))}</span>`:''}</div>
+        <div><b>${c?esc(c.company):'—'}</b> <span class="pkg-badge pkg-${c?c.package:'basic'}">${c?PACKAGES[c.package].label:''}</span> ${c&&c.vip?'<span class="badge internal">VIP</span>':''} ${c&&c.paymentHold?'<span class="badge risk">Payment Hold</span>':''}<br/><span class="mono" style="font-size:11px; color:var(--text-mute);">فاتورة ${inv.month} · صدرت ${invIssueText(inv)} · مستحقة قبل ${invDueText(inv)} ${d>=0&&inv.status!=='مدفوعة'?('· متأخرة '+(d+1)+' يوم'):''}</span>${inv.bundleId?`<br/><span class="badge internal">🎁 ${esc(bundleNote(inv))}</span>`:''}</div>
         <div style="text-align:left;"><b style="font-size:16px;">${a.total} ${BILLING.currency}</b>${a.discount>0?`<br/><span style="font-size:11px; color:var(--success);">${a.base} − ${a.discount} (${esc(a.label)})</span>`:`<br/><span style="font-size:11px; color:var(--text-mute);">${esc(a.label)}</span>`}</div>
       </div>
       <div class="form-grid" style="margin-top:10px;">
         <div class="field"><label>مبلغ الباقة (${BILLING.currency})</label><input type="number" value="${inv.baseAmount}" onchange="setInvoiceAmount('${inv.id}', this.value)"/></div>
+        <div class="field"><label>رابط الدفع المرسل للعميل</label><input value="${esc(inv.paymentLink||'')}" placeholder="https://..." onchange="setInvoicePayLink('${inv.id}', this.value)"/></div>
         <div class="field"><label>رابط إيصال الدفع</label><input value="${esc(inv.receiptLink)}" placeholder="https://..." onchange="setInvoiceReceipt('${inv.id}', this.value)"/></div>
         <div class="field"><label>سبب التأخر (إن وجد)</label><select onchange="setInvoiceLateReason('${inv.id}', this.value)"><option value="">—</option>${LATE_REASONS.map(r=>`<option ${inv.lateReason===r?'selected':''}>${r}</option>`).join('')}</select></div>
       </div>
       <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:6px;">
-        ${inv.status!=='مدفوعة'?`<button class="btn btn-sm btn-success" onclick="markInvoicePaid('${inv.id}')">✅ تأكيد الدفع</button>`:`<span class="badge client-visible">مدفوعة ${inv.paidAt?new Date(inv.paidAt).toLocaleDateString('ar-KW-u-nu-latn'):''}</span>`}
+        ${inv.status!=='مدفوعة'?`<label class="hint" style="display:flex; align-items:center; gap:4px; margin:0;">وصل الدفع يوم <input type="date" id="paidon-${inv.id}" value="${today()}" max="${today()}" style="width:auto;"/></label>${payAccountSelect('payacc-'+inv.id)}<button class="btn btn-sm btn-success" onclick="markInvoicePaid('${inv.id}', (document.getElementById('paidon-${inv.id}')||{}).value, (document.getElementById('payacc-${inv.id}')||{}).value)">✅ تأكيد الدفع</button>${inv.paymentLink||c?`<button class="btn btn-sm btn-ghost" onclick="sendPayLinkWa('${inv.id}')">📲 إرسال الفاتورة والرابط واتساب</button>`:''}`:`<span class="badge client-visible">مدفوعة ${inv.paidOn||(inv.paidAt?new Date(inv.paidAt).toLocaleDateString('ar-KW-u-nu-latn'):'')}</span>`}
         ${can('approveDiscount')?`<button class="btn btn-sm btn-ghost" onclick="applyCeoDiscount('${inv.id}')">💠 خصم استثنائي (CEO)</button>`:''}
         ${c?`<button class="btn btn-sm ${c.paymentHold?'btn-success':'btn-danger-ghost'}" onclick="togglePaymentHold('${c.id}')">${c.paymentHold?'🔓 إعادة تفعيل':'⛔ Payment Hold'}</button>`:''}
         ${c?`<button class="btn btn-sm btn-ghost" onclick="toggleVip('${c.id}')">${c.vip?'إزالة VIP':'تعيين VIP'}</button>`:''}
+        ${c && inv.status!=='مدفوعة' && can('approveDiscount')?holdExceptionForm(c):''}
         <button class="btn btn-sm btn-danger-ghost" onclick="cancelInvoice('${inv.id}')">إلغاء الفاتورة</button>
       </div>
     </div>`;}).join('')}`;
@@ -5393,9 +5490,9 @@ function renderCashFlow(){
     },0);
     return {label, total:Math.round(total)};
   };
-  const s1 = scenario(BILLING.earlyPct, 'لو دفع كل العملاء خلال أول يومين (خصم 10%)');
-  const s2 = scenario(BILLING.midPct, 'لو دفعوا خلال أول 5 أيام (خصم 5%)');
-  const s3 = scenario(0, 'لو دفعوا بعد اليوم الخامس (بلا خصم)');
+  const s1 = scenario(BILLING.earlyPct, 'لو دفع كل العملاء خلال يومين من الفاتورة (خصم 10%)');
+  const s2 = scenario(BILLING.midPct, 'لو دفعوا قبل بداية الشهر (خصم 5%)');
+  const s3 = scenario(0, 'لو دفعوا من أول يوم بالشهر (بلا خصم + إيقاف)');
   const late30 = Math.round(s3.total*0.7);
   const holds = STATE.clients.filter(c=>c.paymentHold).length;
   const earlyPayers = STATE.invoices.filter(i=>i.type==='agency' && i.status==='مدفوعة' && (i.appliedDiscountPct||0)>0);
@@ -5419,8 +5516,8 @@ function renderCashFlow(){
     <div class="stat-card ${drPending.length?'risk':''}"><div class="num">${drPending.length}</div><div class="lbl">طلبات خصم معلّقة</div></div>
     <div class="stat-card ok"><div class="num">${drApproved.length}</div><div class="lbl">خصومات مقبولة</div></div>
     <div class="stat-card"><div class="num">${drRejected.length}</div><div class="lbl">خصومات مرفوضة</div></div>
-    <div class="stat-card"><div class="num">${off2530.length}</div><div class="lbl">عملاء 2/5/30 معطّلة لهم</div></div>
-    <div class="stat-card"><div class="num">${benefited.length}</div><div class="lbl">عملاء استفادوا من 2/5/30</div></div>
+    <div class="stat-card"><div class="num">${off2530.length}</div><div class="lbl">عملاء خصم الدفع المبكر معطّل لهم</div></div>
+    <div class="stat-card"><div class="num">${benefited.length}</div><div class="lbl">عملاء استفادوا من الدفع المبكر</div></div>
     <div class="stat-card ${under100.length?'risk':''}"><div class="num">${under100.length}</div><div class="lbl">ربحهم تحت 100 بسبب الخصم</div></div>
   </div>
   <div class="card"><h3>مقارنة التحصيل مع وبدون الخصومات</h3>
@@ -5865,6 +5962,14 @@ const FIN_DEFAULTS = {
   offers: [ {key:'dm3', pkg:'digital', label:'عرض الديجيتال ماركتنج — 3 شهور', months:3, total:477, active:true} ],
   salesCommissionPct: null,        /* % of collected agency fees — private (CEO + finance) */
   commissionScope: 'first',        /* first = first payment of the contract only · all = every payment */
+  incentivePct: 0.20,              /* a point is worth 20% of the role's share of the client's collected fee (company keeps 80%) */
+  incentiveBaseUtil: 0.80,         /* the salary covers a base load = 80% of available hours */
+  incentiveOverloadUtil: 1.20,     /* points above 120% of available hours need CEO approval */
+  leaderIncentivePct: 0.03,        /* CEO and marketing manager: each gets 3% of collected revenue above break-even */
+  adBudgetBilling: 'client_card',  /* client_card = the client pays Meta from their own card (no invoice) · agency = old separate ad invoice */
+  strictCollectionFrom: '2027-01', /* invoices from this month on: automatic stop on the month's first day unpaid */
+  payrollDay: 5,                   /* salaries are paid on this day of every month */
+  incentivePayDay: 15,             /* points incentive: accrued in the work month, paid on this day of the next month */
 };
 const DEFAULT_EXPENSES = [
   {cat:'إيجار',    name:'إيجار المكتب', amount:700},
@@ -5885,7 +5990,7 @@ const ONBOARDING_ITEMS = {
   photographer:['استلام قائمة المعدات','قاعدة رفع اللقطات الخام خلال 24 ساعة'],
   video_editor:['مقاسات المنصات وقواعد المونتاج','مهلة التسليم النهائي 72 ساعة'],
   media_buyer:['صلاحيات Business Manager للعملاء','حدود التنبيه وسجل التحسينات'],
-  sales:['الباقات والأسعار وقاعدة 2/5/30','سجل الوعود قبل تحويل العميل'],
+  sales:['الباقات والأسعار وقواعد التحصيل (فاتورة قبل الشهر بـ5 أيام · إيقاف أول يوم)','سجل الوعود قبل تحويل العميل'],
   marketing_manager:['صلاحيات الاعتماد','مركز القيادة ومركز العمليات'],
 };
 const ACCESS_PLATFORMS = ['Meta Business Manager','حساب إعلاني Meta','Instagram','TikTok','Snapchat','Google Drive','Google Ads'];
@@ -6047,6 +6152,9 @@ function closeChecklist(month){
     {t:'كل فاتورة غير مدفوعة مسجّل لها سبب التأخر', ok: unpaid.every(i=>i.lateReason)},
     {t:'لا توجد مصروفات بانتظار الاعتماد', ok: !STATE.expenses.some(e=>e.status==='pending')},
     {t:'مستحقات الفريلانسرز مسددة', ok: freelancerLines(month).every(l=>l.paid)},
+    {t:'كشف البنك مستورد ومطابق — لا حركات مجهولة', ok: !(STATE.bankLines||[]).some(l=>l.status==='unmatched' && l.date.slice(0,7)<=month)},
+    {t:'لا حركات بالدفتر بانتظار الاعتماد', ok: !(STATE.ledger||[]).some(m=>m.status==='pending' && m.date.slice(0,7)<=month)},
+    {t:'رواتب الشهر مسجّلة كمصروفة', ok: !!(STATE.payrollRuns||{})[month]},
   ];
 }
 function closeMonth(month){
@@ -6088,7 +6196,7 @@ function setFin(path, val){
   if(!can('approveExpense')){ alert('الإعدادات المالية من صلاحية الرئيس التنفيذي فقط.'); return; }
   const keys=path.split('.'); let o=STATE.finSettings; while(keys.length>1) o=o[keys.shift()];
   const k=keys[0]; const n=parseFloat(val);
-  o[k] = (val===''||val==null) ? null : (isNaN(n)? val : (['marginFloor','devBonusPct','collectionRate','varianceThreshold'].includes(k) ? n/100 : n));
+  o[k] = (val===''||val==null) ? null : ((isNaN(n) || /^\d{4}-\d{2}/.test(String(val)))? val : (['marginFloor','devBonusPct','collectionRate','varianceThreshold','incentivePct','incentiveBaseUtil','incentiveOverloadUtil','leaderIncentivePct'].includes(k) ? n/100 : n));
   logAudit(null,'تعديل إعداد مالي', path+' = '+val); saveBiz('finSettings'); render();
 }
 function subscriptionsDue(days){
@@ -6101,7 +6209,7 @@ function subscriptionsDue(days){
 }
 
 /* ---------------- OPERATIONS ---------------- */
-function workingDays(from, to){ let n=0; const d=new Date(from), e=new Date(to); while(d<=e){ const w=d.getDay(); if(w!==5 && w!==6) n++; d.setDate(d.getDate()+1); } return n; }
+function workingDays(from, to){ let n=0; const d=new Date(from), e=new Date(to); while(d<=e){ const w=d.getDay(); if(w!==5 && w!==6 && !isHoliday(ymd(d))) n++; d.setDate(d.getDate()+1); } return n; }
 function leaveDaysInMonth(memberId, month){
   const [y,m]=month.split('-').map(Number); const ms=new Date(y,m-1,1), me=new Date(y,m,0);
   return STATE.leaves.filter(l=>l.memberId===memberId && l.status==='approved').reduce((a,l)=>{
@@ -6383,8 +6491,8 @@ function bizLeaderBanner(){
 function renderPnlCenter(){
   const full=can('seePnL');
   if(!full && !can('recordExpenses')) return `<div class="empty"><div class="big">🔒</div>المالية والأرباح للأدمن فقط.</div>`;
-  const tab=full? getSubTab('pnl','pl') : 'expenses';
-  const bar=!full? '' : subTabsBar('pnl',[{key:'pl',label:'📊 الربح والخسارة'},{key:'budget',label:'🎯 المخطط مقابل الفعلي'},{key:'unit',label:'📐 التعادل والباقات والوحدة'},{key:'cash',label:'💧 السيولة 90 يوماً'},{key:'expenses',label:'🧾 المصروفات والاشتراكات'},{key:'freelance',label:'📷 مستحقات الفريلانسرز'},{key:'people',label:'👥 العائد من كل موظف'},{key:'commission',label:'🤝 نسب المبيعات'},{key:'settings',label:'⚙️ الإعدادات المالية'}]);
+  const tab=full? getSubTab('pnl','pl') : (getSubTab('pnl','expenses')==='ledger'?'ledger':'expenses');
+  const bar=!full? subTabsBar('pnl',[{key:'expenses',label:'🧾 المصروفات'},{key:'ledger',label:'📒 الدفتر والبنك'}]) : subTabsBar('pnl',[{key:'ledger',label:'📒 الدفتر والبنك', badge:((STATE.bankLines||[]).filter(l=>l.status==='unmatched'&&!l.suggest).length+(STATE.ledger||[]).filter(m=>m.status==='pending').length)||''},{key:'incentive',label:'🎯 حوافز النقاط'},{key:'pl',label:'📊 الربح والخسارة'},{key:'budget',label:'🎯 المخطط مقابل الفعلي'},{key:'unit',label:'📐 التعادل والباقات والوحدة'},{key:'cash',label:'💧 السيولة 90 يوماً'},{key:'expenses',label:'🧾 المصروفات والاشتراكات'},{key:'freelance',label:'📷 مستحقات الفريلانسرز'},{key:'people',label:'👥 العائد من كل موظف'},{key:'commission',label:'🤝 نسب المبيعات'},{key:'settings',label:'⚙️ الإعدادات المالية'}]);
   const month=STATE.subTab.pnlMonth||curMonth();
   const monthPicker=`<div class="field" style="max-width:220px;"><label>الشهر</label><select onchange="STATE.subTab.pnlMonth=this.value; render();">${monthsBack(6).reverse().map(m=>`<option ${m===month?'selected':''}>${m}</option>`).join('')}</select></div>`;
   let body='';
@@ -6455,6 +6563,10 @@ function renderPnlCenter(){
     body = renderPeopleEconomics();
   } else if(tab==='commission'){
     body = monthPicker + renderCommissions(month);
+  } else if(tab==='ledger'){
+    body = monthPicker + renderLedgerTab(month);
+  } else if(tab==='incentive'){
+    body = renderIncentiveAdmin();
   } else {
     const F=fin(), inp=(path,val,suf)=>`<input type="number" value="${val??''}" onchange="setFin('${path}', this.value)" ${can('approveExpense')?'':'disabled'}/>${suf?`<span class="hint"> ${suf}</span>`:''}`;
     body = `<div class="notice-box">كل القيم التالية مبدئية — عدّلها لتطابق أرقامك الفعلية وستتحدث كل التقارير فوراً.</div>
@@ -6481,9 +6593,19 @@ function renderPnlCenter(){
       <div class="field"><label>مكافأة إنجاز خطة التطوير %</label>${inp('devBonusPct',Math.round((F.devBonusPct||0)*100))}</div>
       <div class="field"><label>أقل نشاط شهري ليُحتسب الشهر</label>${inp('bonusMinActivity',F.bonusMinActivity)}</div>
       <div class="field"><label>ميزانية المكافآت للربع (فارغ = مجموع المستهدفات)</label>${inp('bonusBudget',F.bonusBudget)}</div></div>
-      <p class="hint">الميزانية تظهر لك فقط — الموظف يرى مستهدفه ومستواه والنقاط المطلوبة للمستوى الأعلى.</p></div>`;
+      <p class="hint">الميزانية تظهر لك فقط — الموظف يرى مستهدفه ومستواه والنقاط المطلوبة للمستوى الأعلى.</p></div>
+    <div class="card"><h3>💳 التحصيل والرواتب وحافز النقاط</h3><div class="form-grid">
+      <div class="field"><label>ميزانية إعلانات العملاء</label><select onchange="setFin('adBudgetBilling', this.value)" ${can('approveExpense')?'':'disabled'}><option value="client_card" ${F.adBudgetBilling!=='agency'?'selected':''}>من بطاقة العميل مباشرة (بدون فاتورة)</option><option value="agency" ${F.adBudgetBilling==='agency'?'selected':''}>فاتورة منفصلة عن طريق الوكالة</option></select></div>
+      <div class="field"><label>الإيقاف التلقائي يبدأ من فواتير شهر</label><input type="month" value="${F.strictCollectionFrom||'2027-01'}" onchange="setFin('strictCollectionFrom', this.value)" ${can('approveExpense')?'':'disabled'}/></div>
+      <div class="field"><label>يوم صرف الرواتب</label>${inp('payrollDay',F.payrollDay)}</div>
+      <div class="field"><label>يوم صرف حافز النقاط (الشهر التالي)</label>${inp('incentivePayDay',F.incentivePayDay)}</div>
+      <div class="field"><label>قيمة النقطة % من حصة الدور</label>${inp('incentivePct',Math.round((F.incentivePct??0.2)*100))}</div>
+      <div class="field"><label>الحمل الأساسي % من الساعات المتاحة</label>${inp('incentiveBaseUtil',Math.round((F.incentiveBaseUtil??0.8)*100))}</div>
+      <div class="field"><label>حد الضغط اللي يحتاج موافقة %</label>${inp('incentiveOverloadUtil',Math.round((F.incentiveOverloadUtil??1.2)*100))}</div>
+      <div class="field"><label>حافز القيادة % فوق التعادل (لكل واحد)</label>${inp('leaderIncentivePct',Math.round((F.leaderIncentivePct??0.03)*1000)/10)}</div></div>
+      <p class="hint">الفاتورة تطلع قبل الشهر بـ${BILLING.issueDaysBefore} أيام، والإيقاف التلقائي أول يوم بدون دفع — ثابتة بالعقد.</p></div>`;
   }
-  if(!full) return `<div class="page-head"><div><h2>🧾 المصروفات والاشتراكات</h2><div class="sub">تسجيل المصاريف ومتابعة الاشتراكات — الأرباح والتقارير المالية عند الأدمن</div></div></div>${body}`;
+  if(!full) return `<div class="page-head"><div><h2>🧾 المصروفات والدفتر</h2><div class="sub">تسجيل المصاريف وحركات الحسابات ومطابقة كشف البنك — الأرباح والتقارير المالية عند الأدمن</div></div></div>${bar}${body}`;
   return `<div class="page-head"><div><h2>📊 المالية والأرباح</h2><div class="sub">ربح وخسارة · ميزانية · سيولة · ربحية الباقات والموظفين — للأدمن فقط</div></div></div>${bar}${body}`;
 }
 /* the money each employee generates — from the real state of each client they serve */
@@ -6530,6 +6652,7 @@ function renderOpsCenter(){
     <div class="card"><h3>🧮 كم عميلاً جديداً يتحمّل الفريق الآن؟</h3><div class="grid-stats">
       ${['basic','standard','premium'].map(k=>bizStat(hr[k].n, `عميل ${PACKAGES[k].label}${hr[k].by?' · المحدِّد: '+deptLabel(hr[k].by):''}`, hr[k].n===0?'risk':'ok')).join('')}</div></div>
     ${bizTable(['القسم','الأعضاء','ساعات متاحة','ساعات مطلوبة','الاستخدام الآن','آخر شهرين','القرار'], sig.map(s=>{ const u=deptUtil(s.d); return `<tr class="${s.triggered?'var-unfav':''}"><td><b>${s.label}</b></td><td>${u.members}</td><td>${Math.round(u.avail)}</td><td>${Math.round(u.demand)}</td><td>${utilBadge(u.util)}</td><td style="font-size:12px;">${monthsBack(fin().hireTriggerMonths).map((mo,i)=>`${mo.slice(5)}/${mo.slice(2,4)}: ${s.hist[i]==null?'—':s.hist[i]+'%'}`).join(' · ')}</td><td>${s.triggered?`<button class="btn btn-sm" onclick="openJob('${s.d}','الطاقة فوق ${fin().hireTriggerUtil}% لمدة ${fin().hireTriggerMonths} شهر')">🧑‍💼 فتح وظيفة</button>`:(s.watch?'👀 مراقبة':'✅ ضمن الطاقة')}</td></tr>`; }))}
+    ${renderHiringAdvice()}
     <div class="section-title">الاستخدام لكل موظف</div>
     ${bizTable(['الموظف','القسم','النوع','المطلوب','المتاح','الاستخدام','الحالة'], activeTeam().map(m=>{ const u=memberUtil(m); return `<tr><td>${esc(m.name)}</td><td>${deptLabel(m.role)}</td><td>${esc(m.employmentType||'')}</td><td>${Math.round(u.demand)} ${u.unit}</td><td>${Math.round(u.avail||0)} ${u.unit}</td><td>${utilBadge(u.util)}</td><td>${onLeave(m.id)?'🌴 في إجازة اليوم':''}</td></tr>`; }))}`;
   } else if(tab==='bottleneck'){
@@ -6682,6 +6805,7 @@ function renderMyHrPanel(){
   const rv=STATE.reviews.filter(x=>x.memberId===me.id).slice(-1)[0];
   const surveyed=me.surveyDone&&me.surveyDone[curMonth()];
   return `<div class="section-title">🧑‍💼 شؤوني</div>
+  ${isFreelancer(me)?'':renderMyIncentiveCard(me)}
   ${isFreelancer(me)?'':renderMyBonusCard(me)}
   ${me.onboarding&&!me.onboarding.doneAt?`<div class="card"><h3>👋 قائمة استقبالك (${me.onboarding.items.filter(i=>i.done).length}/${me.onboarding.items.length})</h3>${me.onboarding.items.map((it,i)=>`<label class="qa-check"><input type="checkbox" ${it.done?'checked':''} onchange="toggleOnboard('${me.id}',${i})"/> ${esc(it.t)}</label>`).join('')}</div>`:''}
   <div class="risk-grid">
@@ -7277,7 +7401,7 @@ const DAILY_STATES = {ok:'✅ سليم — يعمل كما خُطط', action:'�
 function adsRhythmOn(c){ return !!c && (c.service==='ads_only' || (c.service==='both') || c.adsRhythm===true); }
 function adsOnly(c){ return !!c && c.service==='ads_only'; }
 function AD(c){ if(!c.ads) c.ads={log:[], flags:{}}; c.ads.log=c.ads.log||[]; c.ads.flags=c.ads.flags||{}; return c.ads; }
-function isWorkDay(d){ const w=new Date(d).getDay(); return w!==5 && w!==6; }
+function isWorkDay(d){ const w=new Date(d).getDay(); return w!==5 && w!==6 && !isHoliday(String(d).slice(0,10)); }
 function weekStart(d){ const x=new Date(d||today()); x.setDate(x.getDate()-x.getDay()); return x.toISOString().slice(0,10); }   /* Sunday */
 function nowHourKw(){ return new Date().getHours(); }
 function rhythmOwner(c, role){ return c.assigned[role] || (role==='account_manager'? c.assigned.media_buyer : c.assigned.account_manager) || null; }
@@ -7602,7 +7726,7 @@ function renderAdmin(){
   else if(STATE.adminTab==='ops') content = renderOpsCenter();
   else if(STATE.adminTab==='hr') content = renderHrCenter();
   else if(STATE.adminTab==='pnl') content = renderPnlCenter();
-  else if(STATE.adminTab==='finance') content = `<div class="page-head"><div><h2>💵 الفوترة والتحصيل</h2><div class="sub">قاعدة 2/5/30 · فواتير رسوم الوكالة وميزانيات الإعلانات منفصلة · العملة: الدينار الكويتي</div></div></div>${renderFinance()}`;
+  else if(STATE.adminTab==='finance') content = `<div class="page-head"><div><h2>💵 الفوترة والتحصيل</h2><div class="sub">فاتورة قبل الشهر بـ5 أيام · خصم 10% / 5% · إيقاف تلقائي أول يوم بدون دفع · العملة: الدينار الكويتي</div></div></div>${renderFinance()}`;
   else if(STATE.adminTab==='reports') content = renderReportsHub();
   else if(STATE.adminTab==='library') content = renderLibrary();
   else if(STATE.adminTab==='audit') content = renderAuditTrail();
@@ -7612,7 +7736,7 @@ function renderAdmin(){
   const dateTxt = new Date().toLocaleDateString('ar-KW-u-nu-latn',{weekday:'long', day:'numeric', month:'long'});
   const topbar = `<header class="topbar"><div class="topbar-title"><button class="icon-btn menu-btn" onclick="toggleNav()" aria-label="القائمة">${svgIcon('menu')}</button><b class="tb-page">${esc(navLabel(STATE.adminTab)||'')}</b><span class="tb-hello">مرحباً، ${esc(((STATE.currentMember&&STATE.currentMember.name)||'').split(' ')[0]||'بك')} 👋 <span class="tb-role">${esc(ROLES[myRole()].label)}</span></span></div>
     <div class="topbar-actions"><span class="date-chip">${dateTxt}</span>${myNav().includes('alerts')?`<button class="icon-btn" onclick="setAdminTab('alerts')" aria-label="التنبيهات">${svgIcon('alerts')}${unreadN?`<span class="dot">${unreadN>99?'99+':unreadN}</span>`:''}</button>`:''}</div></header>`;
-  return `<div class="shell ${STATE.navOpen?'nav-open':''}">${renderAdminSidebar()}<main class="main">${topbar}<div class="main-inner">${content}</div></main></div>`;
+  return `<div class="shell ${STATE.navOpen?'nav-open':''}">${renderAdminSidebar()}<main class="main">${topbar}<div class="main-inner">${holdCriticalStrip()}${content}</div></main></div>`;
 }
 
 function setSubTab(page, key){ if(key===null){ delete STATE.subTab[page]; } else { STATE.subTab[page] = key; } render(); }
@@ -7772,7 +7896,8 @@ function renderClientPortal(){
   } else if(STATE.clientPortalTab==='billing'){
     const myInv = STATE.invoices.filter(i=>i.clientId===c.id).sort((a,b)=>b.month.localeCompare(a.month));
     const agencyInv = myInv.filter(i=>i.type==='agency' && i.status!=='ملغاة');
-    const cur = agencyInv.find(i=>i.month<=today().slice(0,7)) || agencyInv[agencyInv.length-1];
+    const openInv = agencyInv.filter(i=>i.status!=='مدفوعة' && !(i.bundleIdx>0)).sort((a,b)=>a.month.localeCompare(b.month));
+    const cur = openInv[0] || agencyInv.find(i=>i.month<=today().slice(0,7)) || agencyInv[agencyInv.length-1];
     const pkg = PACKAGES[c.package||'basic'];
     let curBlock = '<div class="empty">لا توجد فاتورة حالية</div>';
     if(cur){
@@ -7781,7 +7906,7 @@ function renderClientPortal(){
       const d = daysSinceDue(cur);
       const toggleOff = c.applyRenewalDiscount===false;
       const noDisc = toggleOff || BILLING.noDiscountPackages.includes(c.package) || cur.firstMonth || cur.fixedPrice;
-      const left10 = BILLING.earlyDays - d, left5 = BILLING.midDays - d;
+      const left10 = d<0 ? Math.min(BILLING.earlyDays - daysSinceIssue(cur), -d) : 0, left5 = d<0 ? -d : 0;
       curBlock = `
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
           <div><b style="font-size:15px;">${bnd?esc(cur.priceLabel||'العرض')+` (${bnd[0].month} → ${bnd[bnd.length-1].month})`:'فاتورة '+cur.month}</b><br/><span style="font-size:12px; color:var(--text-mute);">تاريخ الاستحقاق: ${invDueText(bnd?bnd[0]:cur)}${bnd?' · دفعة وحدة تغطي '+bnd.length+' شهور':''}</span></div>
@@ -7791,12 +7916,13 @@ function renderClientPortal(){
           ${left10>0?`<div class="disc-row"><b>🎉 خصم 10% متاح الآن</b><span class="mono">يتبقى ${left10} يوم</span></div>`:''}
           ${left10<=0 && left5>0?`<div class="disc-row"><b>⏳ خصم 5% متاح</b><span class="mono">يتبقى ${left5} يوم</span></div>`:''}
           ${left5<=0?`<div class="disc-row" style="color:var(--danger);"><b>انتهت فترة الخصم — المبلغ كامل</b><span></span></div>`:''}
-          ${left10>0?`<p class="hint" style="margin:6px 0 0;">ادفع خلال أول يومين لتحصل على 10%، أو حتى اليوم الخامس لتحصل على 5%. بعدها تُحتسب قيمة الباقة كاملة.</p>`:(left5>0?`<p class="hint" style="margin:6px 0 0; color:var(--danger);">تنبيه: خصم 5% ينتهي قريباً.</p>`:'')}
+          ${left10>0?`<p class="hint" style="margin:6px 0 0;">ادفع خلال يومين من الفاتورة لتحصل على 10%، أو قبل ${invDueText(cur)} لتحصل على 5%. من أول يوم بالشهر تُحتسب القيمة كاملة ويتوقف الشغل لين يوصل الدفع.</p>`:(left5>0?`<p class="hint" style="margin:6px 0 0; color:var(--danger);">تنبيه: خصم 5% ينتهي قبل ${invDueText(cur)} — وبعدها يتوقف الشغل لين يوصل الدفع.</p>`:'')}
         </div>`:''}
         ${noDisc && !toggleOff?`<p class="hint">${cur.fixedPrice?'سعر العرض ثابت — لا تنطبق عليه خصومات التجديد.':(cur.firstMonth?'لا تنطبق خصومات التجديد في أول شهر.':'باقة Basic لا تشملها خصومات التجديد.')}</p>`:''}
         ${a.discount>0 && toggleOff?`<p class="hint" style="color:var(--success);">خصم خاص معتمد من الإدارة مطبّق على هذه الفاتورة.</p>`:''}
-        ${cur.status==='متأخرة'?`<div class="risk-strip" style="margin-top:10px;">تنبيه: التأخر في السداد قد يؤدي إلى إيقاف النشر والحملات بعد اليوم ${BILLING.riskDay}.</div>`:''}
-        <p class="hint">طرق الدفع: KNET · تحويل بنكي · رابط دفع. بعد السداد يرجى إرفاق الإيصال للفريق.</p>`;
+        ${cur.status==='متأخرة'||c.paymentHold?`<div class="risk-strip" style="margin-top:10px;">⛔ الخدمة موقوفة مؤقتاً لحين تأكيد الدفع — ترجع فوراً بعد وصول الدفعة.</div>`:(cur.status!=='مدفوعة'?`<p class="hint" style="color:var(--danger);">آخر موعد للدفع قبل ${invDueText(cur)} — من أول يوم بالشهر يتوقف الشغل تلقائياً لين يوصل الدفع.</p>`:'')}
+        ${cur.status!=='مدفوعة' && cur.paymentLink?`<a class="btn btn-sm" href="${esc(cur.paymentLink)}" target="_blank" rel="noopener" style="margin-top:8px;">💳 ادفع الآن</a>`:''}
+        <p class="hint">طرق الدفع: رابط الدفع / KNET · تحويل بنكي لحساب الشركة. بعد السداد يرجى إرفاق الإيصال للفريق.</p>`;
     }
     const ads = myInv.filter(i=>i.type==='ads');
     body = `
@@ -7862,6 +7988,7 @@ function tidyChrome(root){
 document.addEventListener('keydown', e=>{ if(e.key==='Escape' && STATE.navOpen) toggleNav(false); });
 function render(){
   const root = document.getElementById('root');
+  if(SIGN_TOKEN){ root.innerHTML = (STATE.loaded && STATE.sign) ? renderSignPage() : `<div class="loading-screen"><div class="spinner"></div><div>جارِ تحميل العقد…</div></div>`; try{ signPadInit(); }catch(e){} document.title='توقيع العقد — Gorillas Agency'; return; }
   if(!STATE.loaded){ root.innerHTML = `<div class="loading-screen"><div class="spinner"></div><div>جارِ تحميل النظام…</div></div>`; return; }
   if(STATE.view==='login') root.innerHTML = renderLogin();
   else if(STATE.view==='admin') root.innerHTML = renderAdmin();
@@ -7874,11 +8001,772 @@ function render(){
 }
 
 
+
+/* =====================================================================
+   ACCOUNTING · COLLECTION · INCENTIVES · DEALS  (rules: «قواعد المحاسبة وحوافز الموظفين»)
+   ===================================================================== */
+function ymd(d){ const x=new Date(d); return x.getFullYear()+'-'+String(x.getMonth()+1).padStart(2,'0')+'-'+String(x.getDate()).padStart(2,'0'); }
+function notifyMember(memberId, message, clientId){
+  const m=STATE.team.find(x=>x.id===memberId); if(!m) return;
+  STATE.notifications.unshift({id:uid('nt'), clientId:clientId||null, target:m.role, memberId:m.id, message, waMessage:message, date:nowIso(), read:false});
+  saveNotifications();
+}
+function canLedger(){ return can('recordExpenses') || can('approveExpense'); }
+
+/* ---------- official holidays (Kuwait) — out of lead response time and working days ---------- */
+var KW_HOLIDAYS_DEFAULT = [
+  {date:'2027-01-01', name:'رأس السنة الميلادية'}, {date:'2027-01-03', name:'عطلة بدل رأس السنة'},
+  {date:'2027-01-07', name:'الإسراء والمعراج (بدل)', est:true},
+  {date:'2027-02-25', name:'العيد الوطني'}, {date:'2027-02-26', name:'عيد التحرير'},
+  {date:'2027-03-09', name:'عيد الفطر', est:true}, {date:'2027-03-10', name:'عيد الفطر', est:true}, {date:'2027-03-11', name:'عيد الفطر', est:true},
+  {date:'2027-05-15', name:'وقفة عرفة', est:true}, {date:'2027-05-16', name:'عيد الأضحى', est:true}, {date:'2027-05-17', name:'عيد الأضحى', est:true}, {date:'2027-05-18', name:'عيد الأضحى', est:true},
+  {date:'2027-06-06', name:'رأس السنة الهجرية', est:true}, {date:'2027-08-15', name:'المولد النبوي', est:true}, {date:'2027-12-25', name:'الإسراء والمعراج', est:true},
+];
+function holidayList(){ const s=STATE.leadSettings; return (s && Array.isArray(s.holidays)) ? s.holidays : KW_HOLIDAYS_DEFAULT; }
+function isHoliday(d){ const s=String(d||'').slice(0,10); return holidayList().some(h=>h.date===s); }
+function holidayName(d){ const s=String(d||'').slice(0,10), h=holidayList().find(x=>x.date===s); return h? h.name : ''; }
+function saveHolidays(list, note){
+  if(!isAdmin()){ alert('العطل الرسمية من صلاحية أدمن النظام.'); return; }
+  STATE.leadSettings=Object.assign({}, LEAD_DEFAULTS, STATE.leadSettings||{}, {holidays:list.slice().sort((a,b)=>a.date.localeCompare(b.date))});
+  saveBiz('leadSettings'); logAudit(null,'العطل الرسمية', note||''); render();
+}
+function addHoliday(){
+  const d=(document.getElementById('hol-date')||{}).value||'', n=((document.getElementById('hol-name')||{}).value||'').trim();
+  if(!d || !n){ alert('حدد التاريخ واكتب اسم العطلة.'); return; }
+  saveHolidays(holidayList().filter(h=>h.date!==d).concat([{date:d, name:n}]), 'إضافة '+d+' — '+n);
+}
+function removeHoliday(d){ saveHolidays(holidayList().filter(h=>h.date!==d), 'حذف '+d); }
+function confirmHoliday(d){ saveHolidays(holidayList().map(h=>h.date===d? Object.assign({}, h, {est:false}) : h), 'تأكيد '+d); }
+function renderHolidaysCard(){
+  const list=holidayList().filter(h=>h.date>=today().slice(0,4)+'-01-01');
+  return `<div class="card"><h3>🗓️ العطل الرسمية — ما تنحسب من وقت الرد على العملاء المحتملين</h3>
+    <p class="hint" style="margin-top:0;">وقت الرد يوقف في العطل الرسمية مثل الجمعة والسبت، ويكمل أول يوم دوام بعدها. التواريخ المعلّمة «تقديري» تعتمد على رؤية الهلال — عدّلها أو أكّدها لما تعلن الحكومة.</p>
+    ${list.length?bizTable(['التاريخ','العطلة',''], list.map(h=>`<tr><td class="mono">${h.date}</td><td>${esc(h.name)} ${h.est?'<span class="badge internal">تقديري</span>':''}</td><td>${isAdmin()?`${h.est?`<button class="btn btn-sm btn-ghost" onclick="confirmHoliday('${h.date}')">تأكيد</button>`:''}<button class="btn btn-sm btn-danger-ghost" onclick="removeHoliday('${h.date}')">حذف</button>`:''}</td></tr>`)):'<div class="empty">لا توجد عطل مسجلة</div>'}
+    ${isAdmin()?`<div class="form-grid" style="margin-top:8px;"><div class="field"><label>التاريخ</label><input type="date" id="hol-date"/></div><div class="field"><label>اسم العطلة</label><input id="hol-name" placeholder="مثال: عيد الفطر"/></div></div><button class="btn btn-sm" onclick="addHoliday()">+ إضافة عطلة</button>`:''}
+  </div>`;
+}
+
+/* ---------- collection: the stop board, the critical strip, payment links ---------- */
+function dueSoonUnpaid(days){
+  return STATE.invoices.filter(i=>i.type==='agency' && !['مدفوعة','ملغاة'].includes(i.status) && !(i.bundleIdx>0)).filter(i=>{ const d=daysSinceDue(i); return d<0 && d>=-(days||BILLING.issueDaysBefore); }).sort((a,b)=>daysSinceDue(b)-daysSinceDue(a));
+}
+function holdCriticalStrip(){
+  if(!(can('seePayments') || can('approveDiscount'))) return '';
+  const held=STATE.clients.filter(c=>c.paymentHold), eve=dueSoonUnpaid(1).map(i=>STATE.clients.find(c=>c.id===i.clientId)).filter(c=>c && !holdExceptionActive(c));
+  if(!held.length && !eve.length) return '';
+  return `<div class="critical-box" style="margin-bottom:12px;"><div class="critical-row"><div>${held.length?`🚨 <b>${held.length} عميل موقوف لعدم الدفع:</b> ${held.map(c=>esc(c.company)).join('، ')}`:''}${held.length&&eve.length?'<br/>':''}${eve.length?`⚠️ <b>يتوقفون بكرة إذا ما دفعوا اليوم:</b> ${eve.map(c=>esc(c.company)).join('، ')}`:''}</div>${myNav().includes('finance')?`<button class="btn btn-sm" onclick="setAdminTab('finance')">افتح الفوترة</button>`:''}</div></div>`;
+}
+function holdBoard(){
+  const held=STATE.clients.filter(c=>c.paymentHold), soon=dueSoonUnpaid();
+  if(!held.length && !soon.length) return '';
+  const days=c=>c.holdSince? Math.max(0, Math.floor((Date.now()-Date.parse(c.holdSince))/86400000)) : 0;
+  return `<div class="card" style="border:1.5px solid var(--danger);"><h3>⛔ التحصيل اليوم</h3>
+    ${held.length?`<div class="section-title" style="margin-top:0;">موقوفين لعدم الدفع (${held.length})</div>${held.map(c=>{ const inv=clientDueUnpaid(c.id)[0]; return `<div class="critical-row"><div><b>${esc(c.company)}</b> — ${inv?`فاتورة ${inv.month} · ${invoiceAmounts(inv).total} ${BILLING.currency}`:'إيقاف يدوي'} · موقوف من ${days(c)} يوم${c.holdAuto?' (تلقائي)':''}</div>${inv?`<button class="btn btn-sm btn-ghost" onclick="sendPayLinkWa('${inv.id}')">📲 ذكّر العميل</button>`:''}</div>`; }).join('')}`:''}
+    ${soon.length?`<div class="section-title">مستحقة قبل بداية الشهر — ما دفعت بعد (${soon.length})</div>${soon.map(i=>{ const c=STATE.clients.find(x=>x.id===i.clientId), a=invoiceAmounts(i); return `<div class="critical-row"><div><b>${c?esc(c.company):'—'}</b> — ${a.total} ${BILLING.currency} (${esc(a.label)}) · باقي ${-daysSinceDue(i)} يوم على الإيقاف${i.payLinkSentAt?' · الرابط مرسل '+kwDay(i.payLinkSentAt):' · <b style="color:var(--danger);">الرابط ما انرسل</b>'}</div><button class="btn btn-sm btn-ghost" onclick="sendPayLinkWa('${i.id}')">📲 ${i.payLinkSentAt?'ذكّر':'أرسل'} واتساب</button></div>`; }).join('')}`:''}
+  </div>`;
+}
+function holdExceptionForm(c){
+  const e=c.holdException;
+  if(holdExceptionActive(c)) return `<span class="badge internal" title="${esc(e.reason||'')}">استثناء ساري حتى ${e.until} — ${esc(e.reason||'')}</span><button class="btn btn-sm btn-ghost" onclick="endHoldException('${c.id}')">إلغاء الاستثناء</button>`;
+  return `<details style="display:inline-block;"><summary class="btn btn-sm btn-ghost">⏳ استثناء مؤقت (CEO)</summary><div class="form-grid" style="margin-top:6px; min-width:260px;"><div class="field"><label>آخر يوم للاستثناء</label><input type="date" id="hx-until-${c.id}" min="${today()}"/></div><div class="field"><label>السبب</label><input id="hx-reason-${c.id}" placeholder="مثال: وعد بالتحويل يوم 3"/></div></div><button class="btn btn-sm" onclick="grantHoldException('${c.id}')">منح الاستثناء</button></details>`;
+}
+function setInvoicePayLink(id, v){
+  const i=STATE.invoices.find(x=>x.id===id); if(!i) return; const s=String(v||'').trim();
+  if(s && !/^https:\/\/\S+$/i.test(s)){ alert('رابط الدفع لازم يبدأ بـ https://'); render(); return; }
+  i.paymentLink=s; saveInvoices(); logAudit(i.clientId,'رابط الدفع للفاتورة', s? s.slice(0,60) : 'حذف'); render();
+}
+function payMsgFor(inv){
+  const c=STATE.clients.find(x=>x.id===inv.clientId), a=invoiceAmounts(inv), t=discountTier(inv,c), due=invDueText(inv), d=daysSinceDue(inv);
+  const lines=[`مرحباً ${c?(c.name||c.company):''}،`, `فاتورة Gorillas Agency لشهر ${inv.month}: ${a.base} ${BILLING.currency}.`];
+  if(d<0 && t.pct>0) lines.push(`${t.pct>=BILLING.earlyPct?'ادفع خلال يومين من الفاتورة وتحصل على خصم 10%':'ادفع قبل '+due+' وتحصل على خصم 5%'} — المبلغ بعد الخصم ${a.total} ${BILLING.currency}.`);
+  if(d<0) lines.push(`آخر موعد قبل ${due}. من أول يوم بالشهر يتوقف الشغل تلقائياً لين يوصل الدفع.`);
+  else lines.push(`الفاتورة متأخرة والخدمة موقوفة لحين وصول الدفع — ترجع فوراً بعد التأكيد.`);
+  if(inv.paymentLink) lines.push(`رابط الدفع: ${inv.paymentLink}`); else lines.push('الدفع بالتحويل البنكي لحساب الشركة، وأرسل لنا الإيصال هنا.');
+  return lines.join('\n');
+}
+function sendPayLinkWa(invId){
+  const inv=STATE.invoices.find(x=>x.id===invId); if(!inv) return; const c=STATE.clients.find(x=>x.id===inv.clientId); if(!c) return;
+  if(!c.phone){ alert('رقم واتساب العميل غير مسجّل — أضفه من ملف العميل.'); return; }
+  openWhatsApp(c, payMsgFor(inv));
+  inv.payLinkSentAt=nowIso(); inv.flags=inv.flags||{}; inv.flags.issued=true; saveInvoices();
+  logAudit(c.id,'إرسال الفاتورة ورابط الدفع (واتساب)', inv.month); render();
+}
+
+/* ---------- money accounts ---------- */
+var LEDGER_ACCOUNTS = [{key:'bank', name:'البنك الأهلي الكويتي — حساب الشركة'}, {key:'gateway', name:'رابط الدفع / KNET'}];
+var LEDGER_CATS = {
+  in:['دفعة عميل','دفعة عقد جديد','دفعة خدمة إضافية','إيداع من الشركاء','تحويل بين الحسابات','استرجاع من مورّد','أخرى'],
+  out:['رواتب','حوافز','مصروف تشغيلي','اشتراكات','فريلانسر','رسوم رابط الدفع / البنك','سحب الشركاء','استرجاع لعميل','تحويل بين الحسابات','أخرى'],
+};
+function ledgerAccounts(){ const s=(fin()&&fin().accounts)||{}; return LEDGER_ACCOUNTS.map(a=>Object.assign({}, a, s[a.key]||{})); }
+function accName(k){ const a=ledgerAccounts().find(x=>x.key===k); return a? a.name : k; }
+function payAccountSelect(id){ return `<select id="${id}" style="width:auto;" title="وين وصل الدفع؟">${LEDGER_ACCOUNTS.map(a=>`<option value="${a.key}" ${a.key==='gateway'?'selected':''}>${a.key==='gateway'?'رابط الدفع / KNET':'تحويل بنكي'}</option>`).join('')}</select>`; }
+function me_(){ return (STATE.currentMember&&STATE.currentMember.name)||'—'; }
+
+/* every movement in or out — corrections by reversal, never by editing an approved line */
+function ledgerAdd(o, silent){
+  STATE.ledger = STATE.ledger||[];
+  const mv = Object.assign({id:uid('mv'), date:today(), account:'bank', dir:'in', amount:0, cat:'أخرى', party:'', memo:'', ref:'', source:'manual', by:me_(), at:nowIso()}, o);
+  mv.amount = Math.round((Number(mv.amount)||0)*1000)/1000;
+  mv.status = o.status || (can('approveExpense') ? 'approved' : 'pending');
+  if(mv.status==='approved'){ mv.approvedBy=me_(); mv.approvedAt=nowIso(); }
+  STATE.ledger.push(mv);
+  if(mv.status==='pending') pushNotification(null, ['ceo'], `📒 حركة ${mv.dir==='in'?'دخل':'صرف'} ${kd(mv.amount)} (${mv.cat}${mv.party?' — '+mv.party:''}) بانتظار اعتمادك.`);
+  logAudit(mv.clientId||null, 'تسجيل حركة مالية', `${mv.dir==='in'?'+':'−'}${kd(mv.amount)} · ${mv.cat} · ${accName(mv.account)}${mv.party?' · '+mv.party:''}`);
+  saveBiz('ledger'); if(!silent) render();
+  return mv;
+}
+function ledgerFromInvoice(inv, account){
+  if(!inv || inv.ledgerId) return;
+  const c=STATE.clients.find(x=>x.id===inv.clientId);
+  const dl=dealForClient(c);
+  if(dl && dl.payment && dl.payment.ledgerId && !dl.payment.usedBy && inv.type==='agency'){ inv.ledgerId=dl.payment.ledgerId; dl.payment.usedBy=inv.id; saveBiz('deals'); return; }
+  const amt = inv.bundleId ? (bundleOf(inv)||[inv]).reduce((t,i)=>t+invoiceAmounts(i).total,0) : invoiceAmounts(inv).total;
+  const mv = ledgerAdd({date:inv.paidOn||today(), account:account||'gateway', dir:'in', amount:amt, cat: inv.type==='extra'?'دفعة خدمة إضافية':'دفعة عميل',
+    party:c?c.company:'', memo:`فاتورة ${inv.month}${inv.bundleId?' (عرض مدفوع مقدماً)':''}`, invoiceId:inv.id, clientId:inv.clientId, source:'invoice',
+    status: can('approveExpense')?'approved':'pending'}, true);
+  inv.ledgerId = mv.id;
+  autoMatchBank(true);
+}
+function ledgerApprove(id){
+  if(!can('approveExpense')){ alert('اعتماد الحركات من صلاحية «اعتماد المصروفات» (إسماعيل أو عيسى).'); return; }
+  const m=(STATE.ledger||[]).find(x=>x.id===id); if(!m || m.status!=='pending') return;
+  m.status='approved'; m.approvedBy=me_(); m.approvedAt=nowIso();
+  logAudit(m.clientId||null,'اعتماد حركة مالية', `${m.dir==='in'?'+':'−'}${kd(m.amount)} · ${m.cat}`); saveBiz('ledger'); render();
+}
+function ledgerReject(id){
+  if(!can('approveExpense')) return;
+  const m=(STATE.ledger||[]).find(x=>x.id===id); if(!m || m.status!=='pending') return;
+  if(m.invoiceId){ alert('هذي الحركة مربوطة بتأكيد دفع فاتورة — صحّحها بعكس القيد بعد الاعتماد، أو راجع تأكيد الدفع.'); return; }
+  m.status='rejected'; m.rejectedBy=me_(); logAudit(null,'رفض حركة مالية', `${kd(m.amount)} · ${m.cat}`); saveBiz('ledger'); render();
+}
+function ledgerReverse(id){
+  if(!can('approveExpense')) return;
+  const m=(STATE.ledger||[]).find(x=>x.id===id); if(!m || m.status!=='approved' || m.reversedBy || m.reversalOf) return;
+  const why=window.prompt('سبب التصحيح (يُكتب في السجل):',''); if(why===null) return;
+  if(!why.trim()){ alert('اكتب سبب التصحيح.'); return; }
+  const r=ledgerAdd({date:today(), account:m.account, dir:m.dir==='in'?'out':'in', amount:m.amount, cat:m.cat, party:m.party, memo:'عكس قيد: '+why.trim(), source:'reversal', reversalOf:m.id, clientId:m.clientId, status:'approved'}, true);
+  m.reversedBy=r.id; saveBiz('ledger'); render();
+}
+function ledgerAddManual(){
+  if(!canLedger()){ alert('تسجيل الحركات يحتاج صلاحية «تسجيل المصاريف».'); return; }
+  const g=k=>(document.getElementById('lg-'+k)||{}).value||'';
+  const amount=parseFloat(g('amount'))||0; if(amount<=0){ alert('اكتب المبلغ.'); return; }
+  if(!g('party').trim() && !g('memo').trim()){ alert('اكتب الجهة أو البيان — ما نسجّل حركة بدون مصدر أو وجهة.'); return; }
+  ledgerAdd({date:g('date')||today(), account:g('account')||'bank', dir:g('dir')||'in', amount, cat:g('cat')||'أخرى', party:g('party').trim(), memo:g('memo').trim(), ref:g('ref').trim()});
+}
+function ledgerTransfer(){
+  if(!canLedger()) return;
+  const g=k=>(document.getElementById('tr-'+k)||{}).value||'';
+  const from=g('from'), to=from==='bank'?'gateway':'bank', amount=parseFloat(g('amount'))||0, fee=parseFloat(g('fee'))||0, date=g('date')||today();
+  if(amount<=0){ alert('اكتب مبلغ التحويل.'); return; }
+  const ref=uid('tr');
+  ledgerAdd({date, account:from, dir:'out', amount:amount+fee, cat:'تحويل بين الحسابات', party:accName(to), memo:`تحويل إلى ${accName(to)}${fee?' (شامل رسوم '+kd(fee)+')':''}`, ref, source:'transfer'}, true);
+  ledgerAdd({date, account:to, dir:'in', amount, cat:'تحويل بين الحسابات', party:accName(from), memo:`تحويل من ${accName(from)}`, ref, source:'transfer'}, true);
+  if(fee>0) ledgerAdd({date, account:from, dir:'out', amount:0, cat:'رسوم رابط الدفع / البنك', party:accName(from), memo:`رسوم تحويل ${kd(fee)} (مشمولة أعلاه)`, ref, source:'transfer', feeInfo:fee}, true);
+  render();
+}
+function setAccountOpening(key){
+  if(!can('approveExpense')){ alert('الأرصدة الافتتاحية من صلاحية الرئيس التنفيذي.'); return; }
+  const amt=(document.getElementById('op-amt-'+key)||{}).value, date=(document.getElementById('op-date-'+key)||{}).value;
+  if(amt==='' || !date){ alert('اكتب الرصيد الافتتاحي وتاريخه (من كشف البنك).'); return; }
+  STATE.finSettings.accounts=Object.assign({}, STATE.finSettings.accounts||{}); STATE.finSettings.accounts[key]=Object.assign({}, STATE.finSettings.accounts[key]||{}, {opening:Number(amt)||0, openingDate:date});
+  logAudit(null,'رصيد افتتاحي', `${accName(key)}: ${kd(Number(amt)||0)} بتاريخ ${date}`); saveBiz('finSettings'); render();
+}
+function ledgerBalance(key, upTo, withPending){
+  const A=ledgerAccounts().find(a=>a.key===key)||{}; let b=Number(A.opening)||0; const from=A.openingDate||'0000-00-00';
+  (STATE.ledger||[]).forEach(m=>{ if(m.account!==key || m.date<from || (upTo && m.date>upTo)) return; if(m.status==='approved' || (withPending && m.status==='pending')) b += m.dir==='in'? m.amount : -m.amount; });
+  return Math.round(b*1000)/1000;
+}
+
+/* ---------- bank statement import (ABKnet export: Excel/CSV) + automatic matching ---------- */
+function normDigits(s){ return String(s==null?'':s).replace(/[٠-٩]/g, d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g, d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d)); }
+function parseAmt(v){ if(typeof v==='number') return v; let s=normDigits(v).trim(); if(!s) return 0; const neg=/^\(.*\)$/.test(s) || /-\s*$/.test(s) || /^-/.test(s) || /\bDR\b|مدين/i.test(s); s=s.replace(/[^0-9.]/g,''); const n=parseFloat(s)||0; return neg? -n : n; }
+var MON = {jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12};
+function parseAnyDate(v){
+  if(v==null || v==='') return null;
+  if(typeof v==='number' && v>20000 && v<80000){ const d=new Date(Math.round((v-25569)*86400000)); return d.toISOString().slice(0,10); }
+  if(v instanceof Date) return ymd(v);
+  const s=normDigits(v).trim(); let m;
+  if((m=s.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})/))) return `${m[1]}-${m[2].padStart(2,'0')}-${m[3].padStart(2,'0')}`;
+  if((m=s.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{2,4})/))){ const y=m[3].length===2?'20'+m[3]:m[3]; return `${y}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`; }
+  if((m=s.match(/^(\d{1,2})[-\s\/]([A-Za-z]{3})[A-Za-z]*[-\s\/,]+(\d{2,4})/))){ const mo=MON[m[2].toLowerCase()]; if(mo){ const y=m[3].length===2?'20'+m[3]:m[3]; return `${y}-${String(mo).padStart(2,'0')}-${m[1].padStart(2,'0')}`; } }
+  return null;
+}
+function parseCsvText(t){
+  const lines=String(t||'').replace(/\r/g,'').split('\n').filter(x=>x.trim());
+  if(!lines.length) return [];
+  const delim=['\t',';',','].map(d=>[d, (lines[0].match(new RegExp(d==='\t'?'\\t':d,'g'))||[]).length]).sort((a,b)=>b[1]-a[1])[0][0];
+  return lines.map(line=>{ const out=[]; let cur='', q=false; for(let i=0;i<line.length;i++){ const ch=line[i]; if(ch==='"'){ if(q && line[i+1]==='"'){ cur+='"'; i++; } else q=!q; } else if(ch===delim && !q){ out.push(cur); cur=''; } else cur+=ch; } out.push(cur); return out.map(x=>x.trim()); });
+}
+function statementColumns(head){
+  const h=head.map(x=>String(x||'').trim().toLowerCase()), f=re=>h.findIndex(x=>re.test(x));
+  let date=f(/value\s*date|تاريخ\s*القيمة/); if(date<0) date=f(/date|تاريخ/);
+  return {date, desc:f(/desc|narrat|detail|particular|remark|البيان|الوصف|التفاصيل|ملاحظ/), debit:f(/debit|withdraw|مدين|سحب|out/), credit:f(/credit|deposit|دائن|إيداع|in\b/),
+    amount:f(/^amount|المبلغ|القيمة/), balance:f(/balance|الرصيد/), ref:f(/ref|cheque|المرجع|رقم\s*العملية|مرجع/)};
+}
+function importStatementRows(rows, account){
+  if(!canLedger()){ alert('استيراد كشف البنك يحتاج صلاحية «تسجيل المصاريف».'); return 0; }
+  const hi=rows.findIndex(r=>r.some(x=>/date|تاريخ/i.test(String(x||''))));
+  if(hi<0){ alert('ما لقيت عمود التاريخ في الكشف — تأكد إن أول صف فيه عناوين الأعمدة (التاريخ، البيان، مدين، دائن، الرصيد).'); return 0; }
+  const col=statementColumns(rows[hi]);
+  if(col.date<0 || (col.amount<0 && col.debit<0 && col.credit<0)){ alert('ما قدرت أحدد أعمدة المبلغ (مدين/دائن أو المبلغ).'); return 0; }
+  STATE.bankLines=STATE.bankLines||[];
+  const have=new Set(STATE.bankLines.map(l=>l.key)), importId=uid('imp'); let added=0, skipped=0;
+  rows.slice(hi+1).forEach(r=>{
+    const date=parseAnyDate(r[col.date]); if(!date) return;
+    let amount = col.amount>=0 && (col.debit<0 && col.credit<0) ? parseAmt(r[col.amount]) : (parseAmt(col.credit>=0?r[col.credit]:0) - Math.abs(parseAmt(col.debit>=0?r[col.debit]:0)));
+    amount=Math.round(amount*1000)/1000; if(!amount) return;
+    const desc=String(col.desc>=0? r[col.desc]||'' : '').trim(), ref=String(col.ref>=0? r[col.ref]||'' : '').trim(), balance=col.balance>=0 && String(r[col.balance]).trim()!=='' ? parseAmt(r[col.balance]) : null;
+    const key=[account,date,amount,desc,ref,balance].join('|');
+    if(have.has(key)){ skipped++; return; } have.add(key);
+    STATE.bankLines.push({id:uid('bl'), key, account, date, amount, desc, ref, balance, importId, status:'unmatched', importedBy:me_(), importedAt:nowIso()});
+    added++;
+  });
+  logAudit(null,'استيراد كشف حساب', `${accName(account)}: ${added} حركة جديدة${skipped?' · '+skipped+' مكررة تجاهلناها':''}`);
+  saveBiz('bankLines'); const r=autoMatchBank(); render();
+  showToast(`✅ ${added} حركة جديدة · ${r.matched} انطابقت تلقائياً · ${r.suggested} اقتراح · ${r.unknown} مجهولة`);
+  return added;
+}
+function importStatementFile(input){
+  const file=input && input.files && input.files[0]; if(!file) return;
+  const account=(document.getElementById('imp-account')||{}).value||'bank';
+  if(/\.csv$|\.txt$/i.test(file.name)){ const fr=new FileReader(); fr.onload=()=>importStatementRows(parseCsvText(fr.result), account); fr.readAsText(file); return; }
+  if(typeof XLSX==='undefined'){ alert('مكتبة قراءة Excel لم تُحمَّل — جرّب CSV أو تأكد من الإنترنت.'); return; }
+  const fr=new FileReader(); fr.onload=()=>{ try{ const wb=XLSX.read(new Uint8Array(fr.result), {type:'array', cellDates:true}); const ws=wb.Sheets[wb.SheetNames[0]]; importStatementRows(XLSX.utils.sheet_to_json(ws, {header:1, defval:'', raw:true}), account); }catch(e){ alert('تعذّر قراءة الملف: '+e.message); } };
+  fr.readAsArrayBuffer(file);
+}
+function importStatementPaste(){
+  const t=(document.getElementById('imp-paste')||{}).value||''; if(!t.trim()){ alert('الصق أسطر الكشف أولاً (مع صف العناوين).'); return; }
+  importStatementRows(parseCsvText(t), (document.getElementById('imp-account')||{}).value||'bank');
+}
+function nameTokensOf(s){ return normDigits(s).toLowerCase().replace(/[^\p{L}\p{N}\s]/gu,' ').split(/\s+/).filter(w=>w.length>=3 && !['company','co','the','for','شركة','مؤسسة','مطعم'].includes(w)); }
+function descHits(desc, c){ const d=normDigits(desc).toLowerCase(); return c? nameTokensOf((c.company||'')+' '+(c.name||'')).filter(w=>d.includes(w)).length : 0; }
+/* match statement lines to recorded movements; suggest invoice/deal/expense matches; anything left is «unknown» → CEO + finance */
+function autoMatchBank(silent){
+  const out={matched:0, suggested:0, unknown:0};
+  const L=STATE.ledger||[], lines=(STATE.bankLines||[]).filter(l=>l.status==='unmatched');
+  const dd=(a,b)=>Math.abs((Date.parse(a)-Date.parse(b))/86400000);
+  lines.forEach(line=>{
+    const amt=Math.abs(line.amount), dir=line.amount>0?'in':'out';
+    const mv=L.filter(m=>m.account===line.account && m.dir===dir && m.status!=='rejected' && !m.bankLineId && Math.abs(m.amount-amt)<0.01 && dd(m.date,line.date)<=7).sort((a,b)=>dd(a.date,line.date)-dd(b.date,line.date))[0];
+    if(mv){ line.status='matched'; line.matchId=mv.id; mv.bankLineId=line.id; line.suggest=null; out.matched++; return; }
+    let sug=null;
+    if(dir==='in'){
+      const inv=STATE.invoices.filter(i=>!['مدفوعة','ملغاة'].includes(i.status) && !(i.bundleIdx>0)).map(i=>{ const c=STATE.clients.find(x=>x.id===i.clientId); const tot=i.bundleId?(bundleOf(i)||[i]).reduce((t,x)=>t+invoiceAmounts(x,line.date).total,0):invoiceAmounts(i,line.date).total; return {i,c,tot,hit:descHits(line.desc,c)}; }).filter(x=>Math.abs(x.tot-amt)<0.01).sort((a,b)=>b.hit-a.hit);
+      if(inv.length && (inv.length===1 || inv[0].hit>inv[1].hit)) sug={type:'invoice', id:inv[0].i.id, label:`فاتورة ${inv[0].i.month} — ${inv[0].c?inv[0].c.company:''}`};
+      if(!sug){ const dl=(STATE.deals||[]).filter(d=>d.payment && !['مدفوع'].includes(d.payment.status) && Math.abs((d.payment.amount||0)-amt)<0.01); if(dl.length===1) sug={type:'deal', id:dl[0].id, label:`دفعة عقد ${dl[0].company}`}; }
+    } else {
+      const ex=STATE.expenses.filter(e=>e.status==='approved' && Math.abs(e.amount-amt)<0.01 && !L.some(m=>m.expenseId===e.id && (m.month||m.date.slice(0,7))===line.date.slice(0,7)));
+      if(ex.length===1) sug={type:'expense', id:ex[0].id, label:`مصروف: ${ex[0].name}`};
+    }
+    line.suggest=sug;
+    if(sug){ out.suggested++; return; }
+    out.unknown++;
+    if(!line.alerted){ line.alerted=nowIso();
+      pushNotification(null, ['ceo','finance'], `❓ حركة ${dir==='in'?'مجهولة المصدر':'مجهولة الوجهة'} في ${accName(line.account)}: ${dir==='in'?'+':'−'}${kd(amt)} يوم ${line.date}${line.desc?' — «'+line.desc.slice(0,60)+'»':''}. حدّد ${dir==='in'?'مصدرها':'وجهتها'} من المالية ← الدفتر والبنك.`); }
+  });
+  saveBiz('bankLines'); saveBiz('ledger');
+  return out;
+}
+function confirmBankSuggestion(lineId){
+  if(!canLedger()) return;
+  const line=(STATE.bankLines||[]).find(l=>l.id===lineId); if(!line || !line.suggest) return; const s=line.suggest;
+  if(s.type==='invoice'){ if(!can('manageInvoices')){ alert('تأكيد دفع الفواتير يحتاج صلاحية «الفوترة والتحصيل».'); return; } markInvoicePaid(s.id, line.date, line.account); }
+  else if(s.type==='deal') dealMarkPaid(s.id, line.date, line.account, true);
+  else if(s.type==='expense'){ const e=STATE.expenses.find(x=>x.id===s.id); if(e) ledgerAdd({date:line.date, account:line.account, dir:'out', amount:Math.abs(line.amount), cat:e.cat==='اشتراكات'?'اشتراكات':'مصروف تشغيلي', party:e.name, memo:'مطابقة كشف البنك', expenseId:e.id, month:line.date.slice(0,7), source:'import'}, true); }
+  autoMatchBank(true); render();
+}
+function resolveBankLine(lineId){
+  if(!canLedger()) return;
+  const line=(STATE.bankLines||[]).find(l=>l.id===lineId); if(!line) return;
+  const g=k=>(document.getElementById(k+'-'+lineId)||{}).value||'';
+  const cat=g('rb-cat'), party=g('rb-party').trim(); if(!party){ alert('اكتب '+(line.amount>0?'مصدر':'وجهة')+' الحركة.'); return; }
+  const mv=ledgerAdd({date:line.date, account:line.account, dir:line.amount>0?'in':'out', amount:Math.abs(line.amount), cat, party, memo:(g('rb-memo').trim()||line.desc||'').slice(0,140), ref:line.ref, source:'import', bankLineId:line.id}, true);
+  line.status='matched'; line.matchId=mv.id; line.resolvedBy=me_(); saveBiz('bankLines'); render();
+}
+function ignoreBankLine(lineId){
+  if(!can('approveExpense')) return;
+  const line=(STATE.bankLines||[]).find(l=>l.id===lineId); if(!line) return;
+  const why=window.prompt('سبب التجاهل (مثال: حركة مكررة بالكشف):',''); if(!why || !why.trim()) return;
+  line.status='ignored'; line.ignoreReason=why.trim(); line.ignoredBy=me_(); logAudit(null,'تجاهل حركة كشف', `${kd(line.amount)} — ${why.trim()}`); saveBiz('bankLines'); render();
+}
+function statementBalance(key){ const ls=(STATE.bankLines||[]).filter(l=>l.account===key && l.balance!=null).sort((a,b)=>a.date.localeCompare(b.date)); const l=ls[ls.length-1]; return l? {date:l.date, balance:l.balance} : null; }
+
+/* ---------- payroll: the 5th of every month ---------- */
+function payrollMonth(){ const d=new Date(); return d.getDate()<= (fin().payrollDay||5)+10 ? monthAdd(curMonth(),-1) : curMonth(); }
+function payrollTotal(){ return activeTeam().filter(m=>!isFreelancer(m)).reduce((a,m)=>a+memberSalary(m),0); }
+function recordPayroll(month){
+  if(!can('approveExpense')){ alert('تسجيل صرف الرواتب من صلاحية «اعتماد المصروفات».'); return; }
+  STATE.payrollRuns=STATE.payrollRuns||{}; if(STATE.payrollRuns[month]){ alert('رواتب '+month+' مسجّلة مسبقاً.'); return; }
+  const total=payrollTotal(), n=activeTeam().filter(m=>!isFreelancer(m) && memberSalary(m)>0).length;
+  if(!total){ alert('ما فيه رواتب مسجّلة للموظفين.'); return; }
+  if(!confirm(`تسجيل صرف رواتب ${month}: ${kd(total)} لـ ${n} موظف من ${accName('bank')}؟`)) return;
+  const mv=ledgerAdd({date:today(), account:'bank', dir:'out', amount:total, cat:'رواتب', party:`رواتب ${n} موظف`, memo:`رواتب شهر ${month}`, source:'payroll', status:'approved'}, true);
+  STATE.payrollRuns[month]={paidAt:nowIso(), by:me_(), total, count:n, ledgerId:mv.id};
+  saveBiz('payrollRuns'); render();
+}
+
+/* ---------- daily finance tick: payroll reminder, incentive sheet day, unknown movements ---------- */
+function financeTick(){
+  const d=new Date().getDate(), F=fin(), mo=curMonth(), flags=STATE.finFlags||(STATE.finFlags={});
+  const pm=monthAdd(mo,-1);
+  if(can('approveExpense') && d>=(F.payrollDay||5)-2 && d<=(F.payrollDay||5) && !(STATE.payrollRuns||{})[pm]){
+    const total=payrollTotal(), bal=ledgerBalance('bank');
+    notifyOnce(null, ['ceo'], `💸 الرواتب تُصرف يوم ${F.payrollDay||5}: ${kd(total)} عن ${pm}.${(ledgerAccounts()[0].openingDate && bal<total)?` ⚠️ رصيد البنك المسجّل ${kd(bal)} ما يكفي.`:''}`);
+  }
+  if((can('approveBonus')||can('seePnL')) && d>=((F.incentivePayDay||15)-1)){
+    const run=(STATE.incentiveRuns||{})[pm];
+    if(!run || run.status==='draft') notifyOnce(null, ['ceo'], `🎯 ورقة حوافز النقاط عن ${pm} جاهزة للمراجعة — تُصرف يوم ${F.incentivePayDay||15} بعد اعتمادك (المالية ← الحوافز).`);
+  }
+}
+function renderLedgerTab(month){
+  const accs=ledgerAccounts(), L=(STATE.ledger||[]).slice().sort((a,b)=>b.date.localeCompare(a.date)||String(b.at).localeCompare(String(a.at)));
+  const pending=L.filter(m=>m.status==='pending'), lines=STATE.bankLines||[];
+  const unknown=lines.filter(l=>l.status==='unmatched' && !l.suggest), sugg=lines.filter(l=>l.status==='unmatched' && l.suggest);
+  const inM=L.filter(m=>m.date.slice(0,7)===month);
+  const sum=(arr,dir)=>arr.filter(m=>m.dir===dir && m.status==='approved').reduce((a,m)=>a+m.amount,0);
+  const pm=payrollMonth(), pr=(STATE.payrollRuns||{})[pm];
+  const catOpts=dir=>LEDGER_CATS[dir].map(c=>`<option>${c}</option>`).join('');
+  return `
+  <div class="grid-stats">${accs.map(a=>{ const sb=statementBalance(a.key), bal=ledgerBalance(a.key), diff=sb && a.openingDate? Math.round((sb.balance-ledgerBalance(a.key, sb.date))*1000)/1000 : null;
+    return bizStat(a.openingDate? kd(bal) : '—', `${esc(a.name)}${a.openingDate?'':' · حدّد الرصيد الافتتاحي'}${sb?`<br/>الكشف ${sb.date}: ${kd(sb.balance)} ${diff? '· <b style="color:var(--danger);">فرق '+kd(diff)+'</b>':'· ✅ مطابق'}`:''}`, diff?'risk':(a.openingDate?'ok':'')); }).join('')}
+    ${bizStat(kd(sum(inM,'in')), 'دخل '+month, 'ok')}${bizStat(kd(sum(inM,'out')), 'صرف '+month)}${bizStat(pending.length, 'بانتظار الاعتماد', pending.length?'risk':'')}${bizStat(unknown.length, 'حركات مجهولة بالكشف', unknown.length?'risk':'ok')}</div>
+  ${unknown.length?`<div class="card" style="border:1.5px solid var(--danger);"><h3>❓ حركات مجهولة المصدر/الوجهة — حدّدها اليوم</h3>${unknown.map(l=>`<div class="gate-box" style="margin-bottom:8px;">
+      <div><b style="color:${l.amount>0?'var(--success)':'var(--danger)'};">${l.amount>0?'+':'−'}${kd(Math.abs(l.amount))}</b> · ${l.date} · ${esc(accName(l.account))}<br/><span class="hint">${esc(l.desc||'بدون بيان')}${l.ref?' · مرجع '+esc(l.ref):''}</span></div>
+      ${canLedger()?`<div class="form-grid" style="margin-top:6px;"><div class="field"><label>التصنيف</label><select id="rb-cat-${l.id}">${catOpts(l.amount>0?'in':'out')}</select></div><div class="field"><label>${l.amount>0?'المصدر (مين حوّل؟)':'الوجهة (لمين انصرف؟)'}</label><input id="rb-party-${l.id}"/></div><div class="field"><label>ملاحظة</label><input id="rb-memo-${l.id}"/></div></div>
+      <div style="display:flex; gap:6px;"><button class="btn btn-sm" onclick="resolveBankLine('${l.id}')">تسجيل</button>${can('approveExpense')?`<button class="btn btn-sm btn-ghost" onclick="ignoreBankLine('${l.id}')">تجاهل (مكررة)</button>`:''}</div>`:''}</div>`).join('')}</div>`:''}
+  ${sugg.length?`<div class="card"><h3>🔗 اقتراحات مطابقة من كشف البنك</h3>${sugg.map(l=>`<div class="critical-row"><div><b>${l.amount>0?'+':'−'}${kd(Math.abs(l.amount))}</b> · ${l.date} · ${esc(l.desc||'')}<br/><span class="hint">يطابق: ${esc(l.suggest.label)}</span></div>${canLedger()?`<button class="btn btn-sm btn-success" onclick="confirmBankSuggestion('${l.id}')">✅ تأكيد</button>`:''}</div>`).join('')}</div>`:''}
+  ${pending.length && can('approveExpense')?`<div class="card"><h3>⏳ حركات بانتظار اعتمادك</h3>${pending.map(m=>`<div class="critical-row"><div><b>${m.dir==='in'?'+':'−'}${kd(m.amount)}</b> · ${m.cat} · ${esc(m.party||'')} · ${m.date} · ${esc(accName(m.account))}<br/><span class="hint">${esc(m.memo||'')} — سجّلها ${esc(m.by||'')}</span></div><div style="display:flex; gap:6px;"><button class="btn btn-sm btn-success" onclick="ledgerApprove('${m.id}')">اعتماد</button><button class="btn btn-sm btn-ghost" onclick="ledgerReject('${m.id}')">رفض</button></div></div>`).join('')}</div>`:''}
+  <div class="card"><h3>💸 الرواتب — تُصرف يوم ${fin().payrollDay||5} من كل شهر</h3>
+    <p style="margin:0 0 6px;">رواتب <b>${pm}</b>: ${kd(payrollTotal())} — ${pr?`<span class="badge client-visible">مسجّلة ${kwDay(pr.paidAt)} بواسطة ${esc(pr.by)}</span>`:'<span class="badge internal">ما انصرفت بعد</span>'}</p>
+    ${!pr && can('approveExpense')?`<button class="btn btn-sm" onclick="recordPayroll('${pm}')">تسجيل صرف رواتب ${pm} من البنك</button>`:''}
+    <p class="hint">تُسجَّل كحركة صرف وحدة بالإجمالي (بدون أسماء أو رواتب فردية في الدفتر).</p></div>
+  ${canLedger()?`<div class="card"><h3>➕ تسجيل حركة يدوية</h3><div class="form-grid">
+      <div class="field"><label>النوع</label><select id="lg-dir" onchange="document.getElementById('lg-cat').innerHTML=(this.value==='in'?'${LEDGER_CATS.in.map(c=>`<option>${c}</option>`).join('')}':'${LEDGER_CATS.out.map(c=>`<option>${c}</option>`).join('')}')"><option value="in">دخل</option><option value="out">صرف</option></select></div>
+      <div class="field"><label>الحساب</label><select id="lg-account">${accs.map(a=>`<option value="${a.key}">${esc(a.name)}</option>`).join('')}</select></div>
+      <div class="field"><label>المبلغ (${BILLING.currency})</label><input id="lg-amount" type="number" step="0.001" min="0"/></div>
+      <div class="field"><label>التاريخ</label><input id="lg-date" type="date" value="${today()}" max="${today()}"/></div>
+      <div class="field"><label>التصنيف</label><select id="lg-cat">${catOpts('in')}</select></div>
+      <div class="field"><label>الجهة (مين دفع / لمين)</label><input id="lg-party"/></div>
+      <div class="field"><label>البيان</label><input id="lg-memo"/></div>
+      <div class="field"><label>رقم المرجع</label><input id="lg-ref"/></div></div>
+      <button class="btn btn-sm" onclick="ledgerAddManual()">تسجيل</button> <span class="hint">${can('approveExpense')?'تُعتمد مباشرة لأن عندك صلاحية الاعتماد.':'تنتظر اعتماد إسماعيل أو عيسى.'}</span></div>
+    <div class="card"><h3>🔁 تحويل بين الحسابات (رابط الدفع ← البنك)</h3><div class="form-grid">
+      <div class="field"><label>من</label><select id="tr-from"><option value="gateway">رابط الدفع / KNET → البنك</option><option value="bank">البنك → رابط الدفع</option></select></div>
+      <div class="field"><label>المبلغ الواصل</label><input id="tr-amount" type="number" step="0.001"/></div>
+      <div class="field"><label>رسوم الشركة المخصومة</label><input id="tr-fee" type="number" step="0.001" placeholder="0"/></div>
+      <div class="field"><label>التاريخ</label><input id="tr-date" type="date" value="${today()}"/></div></div>
+      <button class="btn btn-sm btn-ghost" onclick="ledgerTransfer()">تسجيل التحويل</button></div>
+    <div class="card"><h3>🏦 استيراد كشف الحساب (ABKnet أو رابط الدفع)</h3>
+      <p class="hint" style="margin-top:0;">نزّل الكشف من ABKnet كـ Excel أو CSV وارفعه هنا — النظام يطابق كل حركة مع الفواتير والمصاريف المسجلة، وأي حركة ما يعرف مصدرها أو وجهتها يرسل فيها تنبيه للـ CEO والمحاسب. الحركات المكررة تنتجاهل تلقائياً.</p>
+      <div class="form-grid"><div class="field"><label>الحساب</label><select id="imp-account">${accs.map(a=>`<option value="${a.key}">${esc(a.name)}</option>`).join('')}</select></div>
+      <div class="field"><label>ملف الكشف (xlsx / csv)</label><input type="file" accept=".xlsx,.xls,.csv,.txt" onchange="importStatementFile(this)"/></div></div>
+      <details><summary class="hint">أو الصق الأسطر من الكشف</summary><textarea id="imp-paste" rows="5" style="width:100%;" placeholder="التاريخ, البيان, مدين, دائن, الرصيد"></textarea><button class="btn btn-sm btn-ghost" onclick="importStatementPaste()">استيراد الملصوق</button></details></div>`:''}
+  ${can('approveExpense')?`<div class="card"><h3>⚙️ الأرصدة الافتتاحية (من كشف البنك يوم البداية)</h3>${accs.map(a=>`<div class="form-grid"><div class="field"><label>${esc(a.name)} — الرصيد</label><input id="op-amt-${a.key}" type="number" step="0.001" value="${a.opening??''}"/></div><div class="field"><label>بتاريخ</label><input id="op-date-${a.key}" type="date" value="${a.openingDate||''}"/></div><div class="field" style="align-self:end;"><button class="btn btn-sm btn-ghost" onclick="setAccountOpening('${a.key}')">حفظ</button></div></div>`).join('')}</div>`:''}
+  <div class="section-title">سجل الحركات <span class="count">${L.length}</span></div>
+  ${L.length?bizTable(['التاريخ','الحساب','دخل','صرف','التصنيف','الجهة / البيان','الحالة',''], L.slice(0,200).map(m=>`<tr class="${m.status==='rejected'?'var-unfav':''}"><td class="mono">${m.date}</td><td style="font-size:12px;">${esc(accName(m.account))}</td><td style="color:var(--success);">${m.dir==='in'?kd(m.amount):''}</td><td style="color:var(--danger);">${m.dir==='out'?kd(m.amount):''}</td><td>${esc(m.cat)}</td><td style="font-size:12px;">${esc(m.party||'')}${m.memo?'<br/><span class="hint">'+esc(m.memo)+'</span>':''}</td><td>${m.status==='approved'?'<span class="badge client-visible">معتمدة</span>':(m.status==='pending'?'<span class="badge internal">بانتظار</span>':'<span class="badge risk">مرفوضة</span>')}${m.bankLineId?' <span class="badge client-visible" title="مطابقة مع كشف البنك">🏦</span>':''}${m.reversedBy?' <span class="badge risk">معكوسة</span>':''}${m.reversalOf?' <span class="badge internal">تصحيح</span>':''}</td><td>${m.status==='approved' && !m.reversedBy && !m.reversalOf && can('approveExpense')?`<button class="btn btn-sm btn-ghost" onclick="ledgerReverse('${m.id}')">عكس</button>`:''}</td></tr>`)):'<div class="empty">ما فيه حركات بعد — تأكيد دفع أي فاتورة يسجّل حركة دخل تلقائياً.</div>'}
+  <div class="notice-box">ربط البنك الأهلي تلقائياً: البنك ما يوفّر ربط مباشر للشركات الصغيرة حالياً، فالطريقة المعتمدة: (1) كل دفعة عميل تنسجل تلقائياً عند تأكيدها، (2) كشف ABKnet يُرفع هنا أسبوعياً ويتطابق تلقائياً، (3) أي حركة مجهولة توصل تنبيه فوري للـ CEO والمحاسب. لما تتأكد شركة رابط الدفع نربط إشعارات الدفع مباشرة (Webhook) ويصير تأكيد الدفع تلقائي.</div>`;
+}
+
+/* ---------- points incentive: extra clients above a fair base load, paid only from collected fees ---------- */
+var INCENTIVE_ROLES_DEFAULT = ['account_manager','designer','media_buyer','video_editor','photographer'];
+function incF(){ const F=fin()||{}; return {pct:F.incentivePct??0.20, lead:F.leaderIncentivePct??0.03, baseUtil:F.incentiveBaseUtil??0.80, overUtil:F.incentiveOverloadUtil??1.20, roles:F.incentiveRoles||INCENTIVE_ROLES_DEFAULT, leaders:F.leaderRoles||['ceo','marketing_manager']}; }
+function stdHours(role){ return ((fin().effortHours[role]||{}).standard)||0; }
+function clientPoints(role, pkg){ const s=stdHours(role); return s? Math.round((((fin().effortHours[role]||{})[pkg]||0)/s)*100)/100 : 0; }
+function roleFrac(role, pkg){ const eh=fin().effortHours, tot=Object.values(eh).reduce((a,r)=>a+(r[pkg]||0),0); return tot? ((eh[role]||{})[pkg]||0)/tot : 0; }
+function monthCollected(c, mo){ const inv=STATE.invoices.find(i=>i.clientId===c.id && i.type==='agency' && i.month===mo && i.status==='مدفوعة'); return inv? invoiceAmounts(inv).total : 0; }
+function memberBaseLoad(m, mo){ const I=incF(), std=stdHours(m.role)||1, cap=(memberAvailHours(m, mo)||0)/std; return {cap, base:cap*I.baseUtil, over:cap*I.overUtil}; }
+function incentiveRows(mo){
+  const I=incF(), run=(STATE.incentiveRuns||{})[mo]||{};
+  const avg={}; I.roles.forEach(r=>{ let share=0, pts=0; STATE.clients.forEach(c=>{ const fee=monthCollected(c,mo), p=clientPoints(r,c.package); if(fee>0 && p>0 && c.assigned && c.assigned[r]){ share+=fee*roleFrac(r,c.package); pts+=p; } }); avg[r]=pts? share/pts : 0; });
+  return activeTeam().filter(m=>I.roles.includes(m.role) && !isFreelancer(m)).map(m=>{
+    const mine=STATE.clients.filter(c=>c.assigned && c.assigned[m.role]===m.id && clientPoints(m.role,c.package)>0);
+    const counted=mine.filter(c=>monthCollected(c,mo)>0), waiting=mine.filter(c=>!(monthCollected(c,mo)>0));
+    const points=Math.round(counted.reduce((a,c)=>a+clientPoints(m.role,c.package),0)*100)/100;
+    const L=memberBaseLoad(m, mo), extra=Math.max(0, points-L.base);
+    const autoExtra=Math.max(0, Math.min(points, L.over)-L.base), overload=Math.max(0, points-Math.max(L.over, L.base));
+    const okOver=!!((run.overloadOk||{})[m.id]);
+    const score=memberKpiScore(m.id, mo), band=kpiBand(score), gate=band==='green'?1:(band==='yellow'?0.5:0);
+    const pv=I.pct*avg[m.role], paidPts=autoExtra+(okOver?overload:0);
+    return {memberId:m.id, name:m.name, role:m.role, points, base:Math.round(L.base*100)/100, over:Math.round(L.over*100)/100, extra:Math.round(extra*100)/100, overload:Math.round(overload*100)/100, okOver, score, band, gate,
+      pointValue:Math.round(pv*1000)/1000, amount:Math.round(paidPts*pv*gate*1000)/1000, counted:counted.map(c=>c.id), waiting:waiting.map(c=>c.company)};
+  });
+}
+function breakEvenRevenue(mo){ const p=pnl(mo), fixed=p.payroll+p.opex, cm=p.revenue>0? (p.revenue-p.direct)/p.revenue : 1; return cm>0? Math.round(fixed/cm) : null; }
+function leaderRows(mo){
+  const I=incF(), run=(STATE.incentiveRuns||{})[mo]||{}, p=pnl(mo), be=breakEvenRevenue(mo);
+  const above=be==null? 0 : Math.max(0, p.collected-be);
+  return activeTeam().filter(m=>I.leaders.includes(m.role)).map(m=>{ const off=!!((run.leaderOff||{})[m.id]); return {memberId:m.id, name:m.name, role:m.role, off, breakEven:be, collected:p.collected, above, pct:I.lead, amount: off?0:Math.round(above*I.lead*1000)/1000}; });
+}
+function computeIncentiveRun(mo){
+  if(!(can('approveBonus')||can('seePnL'))) return;
+  STATE.incentiveRuns=STATE.incentiveRuns||{}; const old=STATE.incentiveRuns[mo]||{};
+  if(old.status==='approved' || old.status==='paid'){ alert('ورقة '+mo+' معتمدة — أي دفعات وصلت بعدها تنحسب تسوية في الشهر اللي بعده.'); return; }
+  const rows=incentiveRows(mo), leaders=leaderRows(mo);
+  const prev=monthAdd(mo,-1), pr=STATE.incentiveRuns[prev];
+  if(pr && ['approved','paid'].includes(pr.status) && !pr.settledInto){ const now=incentiveRows(prev); rows.forEach(r=>{ const f=(pr.rows||[]).find(x=>x.memberId===r.memberId), n=now.find(x=>x.memberId===r.memberId); const d=n&&f? Math.max(0, n.amount-f.amount) : 0; if(d>0){ r.adjust=Math.round(d*1000)/1000; r.adjustNote=`تسوية ${prev}: دفعات عملاء وصلت بعد الإقفال`; } }); }
+  const total=rows.reduce((a,r)=>a+r.amount+(r.adjust||0),0)+leaders.reduce((a,r)=>a+r.amount,0);
+  STATE.incentiveRuns[mo]=Object.assign({}, old, {status:'draft', rows, leaders, total:Math.round(total*1000)/1000, computedAt:nowIso(), computedBy:me_()});
+  saveBiz('incentiveRuns'); render();
+}
+function toggleIncentiveOverload(mo, mid){ if(!can('approveBonus')) return; const r=STATE.incentiveRuns[mo]; if(!r || r.status!=='draft') return; r.overloadOk=Object.assign({}, r.overloadOk||{}); r.overloadOk[mid]=!r.overloadOk[mid]; logAudit(null,'موافقة ضغط فوق 120%', memberName(mid)+' '+mo+': '+(r.overloadOk[mid]?'موافقة':'إلغاء')); computeIncentiveRun(mo); }
+function toggleLeaderIncentive(mo, mid){ if(!can('approveBonus')) return; const r=STATE.incentiveRuns[mo]; if(!r || r.status!=='draft') return; r.leaderOff=Object.assign({}, r.leaderOff||{}); r.leaderOff[mid]=!r.leaderOff[mid]; computeIncentiveRun(mo); }
+function approveIncentiveRun(mo){
+  if(!can('approveBonus')){ alert('اعتماد الحوافز من صلاحية الرئيس التنفيذي.'); return; }
+  const r=(STATE.incentiveRuns||{})[mo]; if(!r || r.status!=='draft') return;
+  if(!confirm(`اعتماد حوافز ${mo} بإجمالي ${kd(r.total)}؟ تُصرف يوم ${fin().incentivePayDay||15} ${monthAdd(mo,1)}.`)) return;
+  r.status='approved'; r.approvedBy=me_(); r.approvedAt=nowIso();
+  const pr=STATE.incentiveRuns[monthAdd(mo,-1)]; if(pr && r.rows.some(x=>x.adjust)) pr.settledInto=mo;
+  STATE.incentives=STATE.incentives||[];
+  const payDate=monthAdd(mo,1)+'-'+String(fin().incentivePayDay||15).padStart(2,'0');
+  r.rows.concat(r.leaders.map(x=>Object.assign({leader:true}, x))).forEach(x=>{
+    const amt=Math.round(((x.amount||0)+(x.adjust||0))*1000)/1000; const id='inc_'+mo+'_'+x.memberId;
+    STATE.incentives=STATE.incentives.filter(i=>i.id!==id);
+    STATE.incentives.push({id, memberId:x.memberId, month:mo, leader:!!x.leader, points:x.points||0, base:x.base||0, extra:x.extra||0, band:x.band||'', gate:x.gate??1, amount:amt, adjust:x.adjust||0, waiting:x.waiting||[], status:'approved', payDate});
+    if(!x.leader && amt>0) notifyMember(x.memberId, `🎯 حافز النقاط عن ${mo}: ${kd(amt)} — يُصرف يوم ${payDate}.`);
+  });
+  logAudit(null,'اعتماد حوافز النقاط', `${mo} — ${kd(r.total)}`); saveBiz('incentiveRuns'); saveBiz('incentives'); render();
+}
+function markIncentivePaid(mo){
+  if(!can('approveExpense')){ alert('تسجيل صرف الحوافز من صلاحية «اعتماد المصروفات».'); return; }
+  const r=(STATE.incentiveRuns||{})[mo]; if(!r || r.status!=='approved') return;
+  if(!confirm(`تسجيل صرف حوافز ${mo} (${kd(r.total)}) من ${accName('bank')}؟`)) return;
+  if(r.total>0){ const mv=ledgerAdd({date:today(), account:'bank', dir:'out', amount:r.total, cat:'حوافز', party:'حوافز النقاط والقيادة', memo:`حوافز شهر ${mo}`, source:'incentive', status:'approved'}, true); r.ledgerId=mv.id; }
+  r.status='paid'; r.paidAt=nowIso(); r.paidBy=me_();
+  (STATE.incentives||[]).filter(i=>i.month===mo).forEach(i=>{ i.status='paid'; i.paidAt=r.paidAt; });
+  saveBiz('incentiveRuns'); saveBiz('incentives'); render();
+}
+function renderIncentiveAdmin(){
+  const mo=STATE.subTab.incMonth||monthAdd(curMonth(),-1), I=incF(), run=(STATE.incentiveRuns||{})[mo];
+  const live=run? null : {rows:incentiveRows(mo), leaders:leaderRows(mo)};
+  const R=run||live, editable=!run || run.status==='draft';
+  const be=breakEvenRevenue(mo), p=pnl(mo);
+  const total=R.rows.reduce((a,r)=>a+r.amount+(r.adjust||0),0)+R.leaders.reduce((a,r)=>a+r.amount,0);
+  const months=[0,1,2,3,4,5].map(i=>monthAdd(curMonth(),-i));
+  const bandTxt=b=>b==='green'?'🟢 100%':(b==='yellow'?'🟡 50%':'🔴 0');
+  return `<div class="field" style="max-width:220px;"><label>شهر العمل</label><select onchange="STATE.subTab.incMonth=this.value; render();">${months.map(m=>`<option ${m===mo?'selected':''}>${m}</option>`).join('')}</select></div>
+  <div class="card"><h3>كيف يشتغل حافز النقاط</h3><p style="font-size:13.5px; line-height:1.9; margin:0;">
+    1) كل عميل = نقاط حسب ساعات دوره بباقته (Standard = نقطة). 2) الراتب يغطي حمل أساسي = ${Math.round(I.baseUtil*100)}% من ساعات الموظف المتاحة. 3) النقاط فوق الأساس فقط تنحسب — ولعملاء <b>دفعوا</b> فقط. 4) قيمة النقطة = ${Math.round(I.pct*100)}% من حصة الدور من رسوم العميل المحصّلة (والشركة تحتفظ بـ ${100-Math.round(I.pct*100)}%). 5) بوابة KPI: 🟢 100% · 🟡 50% · 🔴 0. 6) الضغط فوق ${Math.round(I.overUtil*100)}% يحتاج موافقتك. 7) القيادة (CEO ومدير التسويق): ${Math.round(I.lead*1000)/10}% لكل واحد من المحصّل فوق نقطة التعادل. 8) يُصرف يوم ${fin().incentivePayDay||15} من الشهر اللي بعده — الشركة ما تدفع من جيبها.</p></div>
+  <div class="grid-stats">${bizStat(kd(p.collected),'المحصّل '+mo,'ok')}${bizStat(be==null?'—':kd(be),'نقطة التعادل (إيراد)')}${bizStat(kd(Math.max(0,p.collected-(be||0))),'فوق التعادل')}${bizStat(kd(total),'إجمالي الحوافز', total>0?'':'')}${bizStat(p.collected? pct(total/p.collected):'—','من المحصّل')}</div>
+  <div class="card"><h3>نقاط الفريق — ${mo} ${run?`<span class="badge ${run.status==='paid'?'client-visible':(run.status==='approved'?'client-visible':'internal')}">${run.status==='paid'?'مصروفة':(run.status==='approved'?'معتمدة':'مسودة')}</span>`:'<span class="badge internal">معاينة حية</span>'}</h3>
+    ${R.rows.length?bizTable(['الموظف','الدور','نقاط (محصّلة)','الأساس','فوق الأساس','فوق 120%','KPI','قيمة النقطة','الحافز'], R.rows.map(r=>`<tr><td><b>${esc(r.name)}</b>${r.waiting&&r.waiting.length?`<br/><span class="hint">بانتظار دفع: ${r.waiting.map(esc).join('، ')}</span>`:''}${r.adjust?`<br/><span class="hint" style="color:var(--success);">+${kd(r.adjust)} ${esc(r.adjustNote||'')}</span>`:''}</td><td>${deptLabel(r.role)}</td><td>${r.points}</td><td>${r.base}</td><td>${r.extra}</td><td>${r.overload>0?`${r.overload} ${editable&&run?`<button class="btn btn-sm ${r.okOver?'btn-success':'btn-ghost'}" onclick="toggleIncentiveOverload('${mo}','${r.memberId}')">${r.okOver?'✓ موافق':'موافقة'}</button>`:''}`:'—'}</td><td>${bandTxt(r.band)} <span class="hint">${r.score}%</span></td><td>${kd(r.pointValue)}</td><td><b>${kd(r.amount+(r.adjust||0))}</b></td></tr>`)):'<div class="empty">ما فيه موظفين ضمن الحافز</div>'}
+    <div class="section-title">حافز القيادة</div>
+    ${R.leaders.length?bizTable(['الاسم','الدور','النسبة','فوق التعادل','الحافز',''], R.leaders.map(r=>`<tr class="${r.off?'var-unfav':''}"><td>${esc(r.name)}</td><td>${deptLabel(r.role)}</td><td>${Math.round(r.pct*1000)/10}%</td><td>${kd(r.above)}</td><td><b>${kd(r.amount)}</b></td><td>${editable&&run?`<button class="btn btn-sm btn-ghost" onclick="toggleLeaderIncentive('${mo}','${r.memberId}')">${r.off?'تفعيل':'استبعاد'}</button>`:''}</td></tr>`)):'<div class="empty">لا يوجد</div>'}
+    <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:10px;">
+      ${editable?`<button class="btn btn-sm btn-ghost" onclick="computeIncentiveRun('${mo}')">${run?'↻ إعادة الحساب':'📋 إنشاء ورقة الصرف'}</button>`:''}
+      ${run&&run.status==='draft'&&can('approveBonus')?`<button class="btn btn-sm btn-success" onclick="approveIncentiveRun('${mo}')">✅ اعتماد (${kd(run.total)})</button>`:''}
+      ${run&&run.status==='approved'&&can('approveExpense')?`<button class="btn btn-sm" onclick="markIncentivePaid('${mo}')">💸 تسجيل الصرف من البنك</button>`:''}
+    </div>
+    <p class="hint">الورقة تنحسب يوم ${(fin().incentivePayDay||15)-1} وتُصرف يوم ${fin().incentivePayDay||15}. العميل اللي يدفع بعد الاعتماد ينحسب تسوية في ورقة الشهر اللي بعده. الحمل محسوب على توزيع الفريق الحالي.</p>
+  </div>`;
+}
+function renderMyIncentiveCard(me){
+  const I=incF(); if(!I.roles.includes(me.role) || isFreelancer(me)) return '';
+  const mo=curMonth(), mine=STATE.clients.filter(c=>c.assigned && c.assigned[me.role]===me.id && clientPoints(me.role,c.package)>0);
+  const pts=Math.round(mine.reduce((a,c)=>a+clientPoints(me.role,c.package),0)*100)/100, L=memberBaseLoad(me, mo);
+  const extra=Math.max(0, Math.round((pts-L.base)*100)/100), band=kpiBand(memberKpiScore(me.id, mo));
+  const past=(STATE.incentives||[]).filter(i=>i.memberId===me.id && !i.leader).sort((a,b)=>b.month.localeCompare(a.month)).slice(0,4);
+  const bar=Math.max(0, Math.min(100, L.over? pts/L.over*100 : 0)), baseMark=L.over? L.base/L.over*100 : 0;
+  return `<div class="card"><h3>🎯 حافزي — نقاط العملاء الإضافيين</h3>
+    <p style="font-size:13.5px; margin:0 0 6px;">عندك <b>${mine.length}</b> عميل = <b>${pts}</b> نقطة. حملك الأساسي (يغطيه الراتب): <b>${Math.round(L.base*10)/10}</b> نقطة.</p>
+    <div style="position:relative; background:#eef0f3; border-radius:99px; height:12px; overflow:hidden; margin:8px 0;"><div style="width:${bar}%; height:100%; background:${pts>L.base?'var(--success)':'var(--accent)'};"></div><div style="position:absolute; top:0; bottom:0; right:auto; left:${100-baseMark}%; width:2px; background:#333;" title="الحمل الأساسي"></div></div>
+    <p style="font-size:14px; margin:4px 0;">${extra>0?`🚀 فوق الأساس بـ <b>${extra}</b> نقطة — تنحسب لك عن كل عميل يدفع فاتورة هالشهر.`:`باقي <b>${Math.round((L.base-pts)*10)/10}</b> نقطة وتبدأ النقاط الإضافية.`} KPI الحين: ${band==='green'?'🟢 تاخذ 100%':(band==='yellow'?'🟡 تاخذ 50% — ارفعه فوق 90':'🔴 ما ينصرف حافز — ارفعه فوق 75')}.</p>
+    ${pts>L.over?'<p class="hint">⚠️ ضغطك فوق 120% — النقاط الزايدة تحتاج موافقة الإدارة حفاظاً على الجودة.</p>':''}
+    ${past.length?`<div class="section-title">آخر الحوافز</div>${past.map(i=>`<div style="display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid var(--line); font-size:13px;"><span>${i.month} · ${i.extra} نقطة إضافية${i.gate<1?' · بوابة KPI '+Math.round(i.gate*100)+'%':''}</span><b>${kd(i.amount)} ${i.status==='paid'?'✅ انصرف':'· يُصرف '+i.payDate}</b></div>`).join('')}`:''}
+    <p class="hint">يُصرف يوم ${fin().incentivePayDay||15} من الشهر اللي بعده، وفقط عن العملاء اللي دفعوا — الحافز من فلوس دخلت فعلاً.</p>
+  </div>`;
+}
+
+/* ---------- whom to hire, where the bottleneck is, and whether hiring is the fix ---------- */
+function hiringAdvice(){
+  const F=fin(), bn=bottleneckReport(), sigs=hiringSignals(), be=breakEven();
+  return CAPACITY_DEPTS.map(d=>{
+    const u=deptUtil(d), sig=sigs.find(s=>s.d===d)||{};
+    const ms=activeTeam().filter(m=>m.role===d && !isFreelancer(m)).map(m=>({m, u:memberUtil(m).util}));
+    const spread=ms.length>1? Math.max(...ms.map(x=>x.u))-Math.min(...ms.map(x=>x.u)) : 0;
+    const st=bn.filter(r=>r.st.ownerRole===d), done=st.reduce((a,r)=>a+r.done,0), teamLate=st.reduce((a,r)=>a+r.teamLate,0), nowRed=st.reduce((a,r)=>a+r.nowRed,0);
+    const lateRate=done? teamLate/done : 0, worst=st.slice().sort((a,b)=>(b.teamLate+b.nowRed)-(a.teamLate+a.nowRed))[0];
+    const revs=STATE.kpiEvents.filter(e=>e.month===curMonth() && ['revision','qualityError'].includes(e.type) && ms.some(x=>x.m.id===e.memberId)).length;
+    const fl=['photographer','video_editor'].includes(d);
+    let verdict='لا حاجة', cls='ok', why=`الضغط ${Math.round(u.util)}%`, action='';
+    const free=Math.floor(Math.max(0, u.avail*F.utilTarget/100-u.demand)/(stdHours(d)||1));
+    if(!ms.length && u.demand>0){ verdict='وظّف'; cls='risk'; why='ما فيه أحد بهالقسم وعليه شغل'; action=`افتح وظيفة ${deptLabel(d)}${fl?' أو اعتمد فريلانسر':''}`; }
+    else if(sig.triggered && spread>=30){ verdict='أعد التوزيع أول'; cls='warn'; why=`القسم فوق ${F.hireTriggerUtil}% بس الفرق بين أعضائه ${Math.round(spread)}%`; action='حوّل عملاء من الأعلى ضغطاً للأقل، وإذا بقى فوق الحد شهر ثاني وظّف'; }
+    else if(sig.triggered){ verdict='وظّف'; cls='risk'; why=`الضغط ${Math.round(u.util)}% لمدة ${F.hireTriggerMonths} شهر${lateRate>=0.2?` والتأخير ${pct(lateRate)} بمراحل القسم`:''}`; action=`افتح وظيفة ${deptLabel(d)}${fl?' (أو فريلانسر بالقطعة لين يثبت الطلب)':''}`; }
+    else if(u.util>=F.utilTarget && spread>=30){ verdict='أعد التوزيع'; cls='warn'; why=`فرق الضغط بين الأعضاء ${Math.round(spread)}%`; action='استخدم «التوزيع الذكي» عند إضافة العملاء وحوّل عميل أو اثنين'; }
+    else if(lateRate>=0.25 && u.util<F.utilTarget){ verdict='التوظيف مو الحل'; cls='warn'; why=`التأخير ${pct(lateRate)} والضغط ${Math.round(u.util)}% بس`; action=revs>=3? 'المشكلة جودة وإعادات: راجع البريف ودرّب الموظف' : `المشكلة بالعملية: راجع مرحلة «${worst?worst.st.label:'—'}» والبريف والموافقات`; }
+    else if(sig.watch){ verdict='راقب'; cls='warn'; action='جهّز وصف الوظيفة واجمع مرشحين — لا تعيّن قبل ما يثبت الضغط شهرين'; }
+    else action = free>0? `يتحمّل تقريباً ${free} عميل Standard إضافي` : 'على الحد الصحي';
+    const sal=(F.defaultSalaries||{})[d]||500, cover=be.contrib>0? Math.ceil(sal/be.contrib) : null;
+    return {d, label:deptLabel(d), util:u.util, members:ms.length, spread, lateRate, nowRed, worst:worst&&(worst.teamLate||worst.nowRed)?worst.st.label:'', revs, verdict, cls, why, action, sal, cover};
+  });
+}
+function renderHiringAdvice(){
+  const rows=hiringAdvice(), top=rows.filter(r=>r.verdict==='وظّف').sort((a,b)=>b.util-a.util)[0];
+  const bottleneck=rows.filter(r=>r.worst).sort((a,b)=>(b.lateRate+b.nowRed/10)-(a.lateRate+a.nowRed/10))[0];
+  return `<div class="card"><h3>🧭 مين نوظّف — وهل التوظيف هو الحل؟</h3>
+    <p style="font-size:13.5px; margin:0 0 8px;">${top?`👉 <b>الأولوية: ${top.label}</b> — ${esc(top.why)}.`:'👍 ما فيه قسم يحتاج توظيف الحين.'}${bottleneck?` · الاختناق الأكبر: مرحلة <b>${esc(bottleneck.worst)}</b> (${bottleneck.label}).`:''}</p>
+    ${bizTable(['القسم','الضغط','فرق الضغط بين الأعضاء','تأخير مراحله','القرار','ليش','الخطوة', can('seePnL')?'تكلفة التعيين':''].filter(Boolean), rows.map(r=>`<tr class="${r.cls==='risk'?'var-unfav':''}"><td><b>${r.label}</b> <span class="hint">${r.members} موظف</span></td><td>${utilBadge(r.util)}</td><td>${r.members>1?Math.round(r.spread)+'%':'—'}</td><td>${r.lateRate?pct(r.lateRate):'—'}${r.nowRed?' · 🔴 '+r.nowRed:''}</td><td><span class="badge ${r.cls==='risk'?'risk':(r.cls==='warn'?'internal':'client-visible')}">${r.verdict}</span></td><td style="font-size:12px;">${esc(r.why)}</td><td style="font-size:12px;">${esc(r.action)}</td>${can('seePnL')?`<td style="font-size:12px;">${kd(r.sal)} شهرياً${r.cover?' · يغطي نفسه بـ '+r.cover+' عميل':''}</td>`:''}</tr>`))}
+    <p class="hint">القاعدة: التوظيف لما يكون الضغط فوق ${fin().hireTriggerUtil}% لمدة ${fin().hireTriggerMonths} شهر وموزّع بعدل. إذا الضغط عالي عند شخص واحد = إعادة توزيع. إذا التأخير عالي والضغط عادي = المشكلة بالعملية أو الجودة، مو بالعدد.</p>
+  </div>`;
+}
+
+/* ---------- Sales × Accounting: quote → contract (portal signature) → invoice + payment link → follow-up → ledger ---------- */
+var DEAL_STEPS = [
+  {k:'draft', t:'مسودة العرض'}, {k:'quote_sent', t:'العرض مرسل'}, {k:'contract_sent', t:'العقد مرسل للتوقيع'},
+  {k:'signed', t:'موقّع — بانتظار الدفع'}, {k:'paid', t:'مدفوع — جاهز للتشغيل'}, {k:'active', t:'تحوّل لعميل'}, {k:'lost', t:'خسرناه'},
+];
+var CONTRACT_TERMS_DEFAULT = [
+  'بداية العمل: يبدأ العمل رسمياً بعد توقيع هذا العقد ووصول دفعة الشهر الأول، ويُحسب أول شهر من تاريخ البداية المذكور أعلاه.',
+  'الفوترة: تصدر فاتورة كل شهر قبل بدايته بـ5 أيام مع رابط الدفع. الدفع خلال يومين من الفاتورة = خصم 10%، وقبل بداية الشهر = خصم 5% (لا يشمل باقة Basic ولا الشهر الأول ولا العروض المدفوعة مقدماً).',
+  'التأخر: إذا بدأ الشهر بدون وصول الدفع يتوقف العمل والنشر تلقائياً من أول يوم حتى وصول الدفعة، ولا تُعوَّض أيام التوقف ولا تُمدَّد مدة الشهر.',
+  'ميزانية الإعلانات: يدفعها العميل مباشرة من بطاقته لمنصات الإعلان (ميتا وغيرها)، ولا تدخل ضمن رسوم الوكالة ولا تمر على حسابها.',
+  'المدة والتجديد: مدة العقد المذكورة أعلاه، ويتجدد شهرياً بعد انتهائها ما لم يُبلغ أحد الطرفين الآخر.',
+  'الإلغاء: بإشعار مكتوب عبر واتساب الرسمي قبل 15 يوماً على الأقل من نهاية الشهر المدفوع. المبالغ المدفوعة عن شهر بدأ العمل فيه لا تُسترجع، والعروض المدفوعة مقدماً لا تُسترجع بعد بدء شهرها الأول.',
+  'الإلغاء من الوكالة: يحق للوكالة إنهاء العقد إذا تجاوز التأخر في السداد 15 يوماً، أو عند الإساءة للفريق، مع تسليم ما تم إنجازه ومدفوع.',
+  'ملكية المحتوى: تنتقل ملكية التصاميم والمحتوى المنتج للعميل بعد سداد رسوم الشهر الخاص بها كاملة.',
+  'التواصل الرسمي: واتساب والبوابة الإلكترونية هما قناتا التواصل والموافقات المعتمدتان.',
+  'التوقيع الإلكتروني: كتابة العميل لاسمه ورسم توقيعه والضغط على «أوافق وأوقّع» يعتبر توقيعاً ملزماً لهذا العقد، وتُحفظ نسخة مقفلة منه بالتاريخ والوقت.',
+];
+function contractTerms(){ const t=fin()&&fin().contractTerms; return Array.isArray(t)&&t.length? t : CONTRACT_TERMS_DEFAULT; }
+function dealById(id){ return (STATE.deals||[]).find(d=>d.id===id); }
+function dealForClient(c){ if(!c) return null; return (STATE.deals||[]).find(d=>(d.clientId===c.id) || (c.leadId && d.leadId===c.leadId && d.status!=='lost')) || null; }
+function canDeals(){ return can('manageLeads') || can('leadsAdmin') || can('approveDiscount'); }
+function canEditDeal(d){ return can('leadsAdmin') || can('approveDiscount') || (can('manageLeads') && d.ownerId===STATE.currentMemberId); }
+function dealTotals(d){
+  const months=Math.max(1, parseInt(d.months,10)||1), price=Number(d.monthlyPrice)||0, disc=Math.min(100, Math.max(0, Number(d.discountPct)||0));
+  const offer=d.offerKey? (fin().offers||[]).find(o=>o.key===d.offerKey) : null;
+  const firstBase = offer? Number(offer.total)||0 : price;
+  const first = Math.round(firstBase*(1-disc/100)*1000)/1000;
+  return {months, price, disc, offer, first, firstBase, label: offer? offer.label : `${PACKAGES[d.package]?PACKAGES[d.package].label:''} — ${months} شهر`};
+}
+function dealLog(d, what){ d.history=d.history||[]; d.history.push({at:nowIso(), by:me_(), what}); }
+function newDealFromLead(leadId){
+  if(!canDeals()){ alert('العروض والعقود تحتاج صلاحية «إدارة العملاء المحتملين».'); return; }
+  const l=leadId? leadById(leadId) : null;
+  STATE.deals=STATE.deals||[];
+  const ex=l && STATE.deals.find(d=>d.leadId===l.id && !['lost','active'].includes(d.status)); if(ex){ STATE.dealOpen=ex.id; setAdminTab('sales'); setSubTab('sales','deals'); return; }
+  const start=new Date(); start.setDate(start.getDate()+7);
+  const d={id:uid('dl'), leadId:l?l.id:null, ownerId:(l&&l.ownerId)||STATE.currentMemberId||null, company:l?(l.company||l.name):'', contactName:l?l.name:'', phone:l?l.phone:'', email:l?(l.email||''):'',
+    package:'standard', monthlyPrice:pkgPrice('standard'), months:3, discountPct:0, discountStatus:'none', offerKey:'', services:'', startDate:ymd(start), validUntil:ymd(new Date(Date.now()+7*86400000)),
+    status:'draft', quoteNo:'Q-'+String(Date.now()).slice(-6), invoiceNo:'', payment:{status:'لم يُرسل', amount:0, link:''}, history:[], createdAt:nowIso()};
+  dealLog(d, 'إنشاء عرض سعر'); STATE.deals.push(d); STATE.dealOpen=d.id; saveBiz('deals');
+  if(STATE.adminTab!=='sales') setAdminTab('sales'); setSubTab('sales','deals');
+}
+function setDealField(id, k, v){
+  const d=dealById(id); if(!d || !canEditDeal(d)) return;
+  if(['contract_sent','signed','paid','active'].includes(d.status) && ['package','monthlyPrice','months','discountPct','offerKey','startDate','services','company','contactName'].includes(k)){ alert('العقد انرسل للتوقيع — أي تعديل يحتاج عقد جديد (ألغِ هذا وسوّ عرض جديد).'); render(); return; }
+  if(k==='package'){ d.package=v; d.monthlyPrice=pkgPrice(v)||d.monthlyPrice; }
+  else if(k==='discountPct'){ const n=Math.max(0, Math.min(100, parseFloat(v)||0)); d.discountPct=n; d.discountStatus = n>0? (can('approveDiscount')?'approved':'pending') : 'none';
+    if(n>0 && d.discountStatus==='pending') pushNotification(null, ['ceo'], `💠 خصم ${n}% على عرض ${d.company} بانتظار موافقتك (المبيعات ← العروض والعقود).`); }
+  else if(['monthlyPrice','months'].includes(k)) d[k]=parseFloat(v)||0;
+  else d[k]=v;
+  saveBiz('deals'); render();
+}
+function approveDealDiscount(id, ok){ if(!can('approveDiscount')) return; const d=dealById(id); if(!d) return; d.discountStatus=ok?'approved':'rejected'; if(!ok) d.discountPct=0; dealLog(d, ok?'موافقة CEO على الخصم':'رفض الخصم'); saveBiz('deals'); if(d.ownerId) notifyMember(d.ownerId, `${ok?'✅ تمت الموافقة على':'❌ رُفض'} خصم عرض ${d.company}.`); render(); }
+function dealCheck(d){
+  const t=dealTotals(d), miss=[];
+  if(!d.company) miss.push('اسم الشركة'); if(!d.contactName) miss.push('اسم المسؤول'); if(!d.phone) miss.push('رقم الواتساب'); if(!t.first) miss.push('السعر'); if(!d.startDate) miss.push('تاريخ البداية');
+  if(d.discountStatus==='pending') miss.push('موافقة الـ CEO على الخصم');
+  return miss;
+}
+function dealQuoteText(d){
+  const t=dealTotals(d);
+  return [`عرض سعر ${d.quoteNo} — Gorillas Agency`, `السادة ${d.company} — ${d.contactName}`, `الخدمة: ${t.label}${d.services?' · '+d.services:''}`,
+    t.offer? `قيمة العرض: ${t.firstBase} ${BILLING.currency} تُدفع مقدماً${t.disc?` — بعد الخصم ${t.first} ${BILLING.currency}`:''}` : `الرسوم الشهرية: ${t.price} ${BILLING.currency}${t.disc?` — أول شهر بعد خصم ${t.disc}%: ${t.first} ${BILLING.currency}`:''}`,
+    `المدة: ${t.months} شهر · البداية المقترحة: ${d.startDate}`, `ميزانية الإعلانات تُدفع من بطاقتكم مباشرة لميتا.`, `العرض ساري حتى ${d.validUntil}.`].join('\n');
+}
+function sendDealQuote(id){
+  const d=dealById(id); if(!d || !canEditDeal(d)) return; const miss=dealCheck(d); if(miss.length){ alert('ناقص: '+miss.join('، ')); return; }
+  openWhatsApp({phone:d.phone}, dealQuoteText(d)+'\n\nإذا مناسب لكم نرسل العقد للتوقيع الإلكتروني ✍️');
+  d.status='quote_sent'; d.quoteSentAt=nowIso(); dealLog(d,'إرسال عرض السعر واتساب'); saveBiz('deals'); render();
+}
+function buildContractText(d){
+  const t=dealTotals(d);
+  return [`عقد تقديم خدمات تسويق — رقم ${d.quoteNo.replace('Q-','C-')}`, `الطرف الأول: Gorillas Agency — الكويت.`, `الطرف الثاني: ${d.company}، ويمثله ${d.contactName} (${d.phone}).`, '',
+    `الخدمة: ${t.label}${d.services?' — '+d.services:''}.`,
+    t.offer? `القيمة: ${t.first} ${BILLING.currency} تُدفع مقدماً عن ${t.offer.months} شهور.` : `الرسوم الشهرية: ${t.price} ${BILLING.currency}${t.disc?` (أول شهر بعد خصم ${t.disc}%: ${t.first} ${BILLING.currency})`:''}.`,
+    `مدة العقد: ${t.months} شهر تبدأ من ${d.startDate}.`, '', 'الشروط:', ...contractTerms().map((x,i)=>`${i+1}. ${x}`)].join('\n');
+}
+function hashText(s){ let h1=0x811c9dc5, h2=5381; for(let i=0;i<s.length;i++){ const c=s.charCodeAt(i); h1=Math.imul(h1^c, 16777619)>>>0; h2=((h2<<5)+h2+c)>>>0; } return h1.toString(16).padStart(8,'0')+h2.toString(16).padStart(8,'0'); }
+function signToken(){ const a=new Uint8Array(24); (window.crypto||{}).getRandomValues? crypto.getRandomValues(a) : a.forEach((_,i)=>a[i]=Math.random()*256|0); return Array.from(a, b=>'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_'[b%64]).join(''); }
+function signUrl(d){ return location.origin+location.pathname+'#sign='+d.signToken; }
+function sendDealContract(id){
+  const d=dealById(id); if(!d || !canEditDeal(d)) return; const miss=dealCheck(d); if(miss.length){ alert('ناقص: '+miss.join('، ')); return; }
+  if(!d.signToken || d.status==='draft' || d.status==='quote_sent'){ d.contractText=buildContractText(d); d.contractHash=hashText(d.contractText); d.signToken=signToken(); d.contractSentAt=nowIso(); }
+  d.status='contract_sent'; dealLog(d,'إرسال العقد للتوقيع الإلكتروني');
+  openWhatsApp({phone:d.phone}, `مرحباً ${d.contactName}،\nهذا عقد خدمات Gorillas Agency لـ ${d.company} — اقرأه ووقّع إلكترونياً من الرابط (دقيقة وحدة):\n${signUrl(d)}\nبعد التوقيع نرسل لكم الفاتورة ورابط الدفع، والشغل يبدأ ${d.startDate} بعد وصول الدفعة.`);
+  saveBiz('deals'); render();
+}
+function issueDealInvoice(id){
+  const d=dealById(id); if(!d || !canEditDeal(d)) return;
+  if(d.status!=='signed'){ alert('الفاتورة تطلع بعد توقيع العقد.'); return; }
+  const t=dealTotals(d), link=((document.getElementById('dl-paylink-'+id)||{}).value||'').trim();
+  if(link && !/^https:\/\/\S+$/i.test(link)){ alert('رابط الدفع لازم يبدأ بـ https://'); return; }
+  d.invoiceNo=d.invoiceNo||('INV-'+String(Date.now()).slice(-6));
+  d.payment=Object.assign({}, d.payment, {amount:t.first, link:link||d.payment.link||'', status:'مرسل', sentAt:nowIso(), due:d.startDate});
+  dealLog(d, `إصدار الفاتورة ${d.invoiceNo} (${t.first} ${BILLING.currency}) وإرسال رابط الدفع`);
+  openWhatsApp({phone:d.phone}, `شكراً لتوقيعكم ${d.contactName} 🌟\nفاتورة ${d.invoiceNo} — ${t.label}: ${t.first} ${BILLING.currency}.\n${d.payment.link?'رابط الدفع: '+d.payment.link:'الدفع بالتحويل البنكي لحساب الشركة، وأرسلوا الإيصال هنا.'}\nآخر موعد للدفع قبل ${d.startDate} — الشغل يبدأ بعد وصول الدفعة.`);
+  saveBiz('deals'); render();
+}
+function setDealPayStatus(id, st){
+  const d=dealById(id); if(!d || !canEditDeal(d)) return;
+  if(st==='مدفوع'){ dealMarkPaid(id, (document.getElementById('dl-paidon-'+id)||{}).value||today(), (document.getElementById('dl-acc-'+id)||{}).value||'gateway'); return; }
+  d.payment.status=st; d.payment.failedAt= st==='فشل'? nowIso() : d.payment.failedAt; dealLog(d, 'حالة الدفع: '+st);
+  if(st==='فشل') pushNotification(null, ['ceo'], `⚠️ فشل دفع ${d.company} (${d.invoiceNo}) — المسؤول: ${memberName(d.ownerId)}.`);
+  saveBiz('deals'); render();
+}
+function dealMarkPaid(id, paidOn, account, fromBank){
+  const d=dealById(id); if(!d) return; if(!(canEditDeal(d) || canLedger())) return;
+  if(d.payment.status==='مدفوع') return;
+  const amt=d.payment.amount||dealTotals(d).first;
+  d.payment=Object.assign({}, d.payment, {status:'مدفوع', paidOn:paidOn||today(), account:account||'gateway', amount:amt});
+  const mv=ledgerAdd({date:d.payment.paidOn, account:d.payment.account, dir:'in', amount:amt, cat:'دفعة عقد جديد', party:d.company, memo:`فاتورة ${d.invoiceNo||''} — ${dealTotals(d).label}`, dealId:d.id, source:fromBank?'import':'deal', status:can('approveExpense')?'approved':'pending'}, true);
+  d.payment.ledgerId=mv.id; d.status='paid'; dealLog(d, `تأكيد الدفع ${kd(amt)}`);
+  pushNotification(null, ['ceo'], `✅ ${d.company} دفع ${kd(amt)} (${d.invoiceNo}) — العقد موقّع. حوّله لعميل وابدأ التشغيل ${d.startDate}.`);
+  if(d.ownerId && d.ownerId!==STATE.currentMemberId) notifyMember(d.ownerId, `✅ وصل دفع ${d.company} — مبروك الصفقة!`);
+  if(d.leadId){ const l=leadById(d.leadId); if(l && l.stage!=='تم البيع'){ try{ l.stage='تم البيع'; l.status='تم التوقيع'; l.statusAt=nowIso(); l.wonAt=l.wonAt||nowIso(); l.dealValue=dealTotals(d).price||amt; saveLeads(); }catch(e){} } }
+  saveBiz('deals'); autoMatchBank(true); render();
+}
+function dealToClient(id){
+  const d=dealById(id); if(!d) return;
+  if(!can('manageClients')){ pushNotification(null, ['ceo'], `📌 ${d.company} جاهز يتحوّل لعميل (موقّع ومدفوع).`); alert('تم تنبيه الإدارة لتحويله لعميل.'); return; }
+  if(d.leadId) leadToClient(d.leadId); else { STATE.openPanels=STATE.openPanels||{}; STATE.openPanels['new-client']=true; setAdminTab('clients'); }
+}
+function markDealLost(id){ const d=dealById(id); if(!d || !canEditDeal(d)) return; const why=window.prompt('سبب خسارة الصفقة:',''); if(why===null) return; d.status='lost'; d.lostReason=why.trim(); d.signToken=null; dealLog(d,'خسرناها: '+why.trim()); saveBiz('deals'); render(); }
+function printDealDoc(id, kind){
+  const d=dealById(id); if(!d) return; const t=dealTotals(d);
+  const body = kind==='invoice'
+    ? `<h2>فاتورة ${esc(d.invoiceNo||'')}</h2><p>التاريخ: ${today()}<br/>إلى: ${esc(d.company)} — ${esc(d.contactName)}</p><table><tr><th>البند</th><th>المبلغ</th></tr><tr><td>${esc(t.label)}</td><td>${t.firstBase} ${BILLING.currency}</td></tr>${t.disc?`<tr><td>خصم ${t.disc}%</td><td>− ${Math.round((t.firstBase-t.first)*1000)/1000}</td></tr>`:''}<tr><th>الإجمالي</th><th>${t.first} ${BILLING.currency}</th></tr></table><p>آخر موعد للدفع: قبل ${esc(d.startDate)}${d.payment&&d.payment.link?'<br/>رابط الدفع: '+esc(d.payment.link):''}</p>`
+    : kind==='contract' ? `<pre style="white-space:pre-wrap; font-family:inherit; font-size:14px; line-height:1.9;">${esc(d.contractText||buildContractText(d))}</pre>${d.signedAt?`<hr/><p>وقّعه: <b>${esc(d.signedName||'')}</b> — ${esc(new Date(d.signedAt).toLocaleString('ar-KW-u-nu-latn'))}<br/>بصمة النص: <span style="font-family:monospace">${esc(d.contractHash||'')}</span></p>${d.signature?`<img src="${d.signature}" style="max-width:280px; border:1px solid #ddd;"/>`:''}`:''}`
+    : `<pre style="white-space:pre-wrap; font-family:inherit; font-size:15px; line-height:2;">${esc(dealQuoteText(d))}</pre>`;
+  const w=window.open('', '_blank'); if(!w){ alert('اسمح بالنوافذ المنبثقة للطباعة.'); return; }
+  w.document.write(`<!doctype html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><title>${esc(d.company)}</title><style>body{font-family:Tajawal,Arial,sans-serif;padding:32px;max-width:760px;margin:auto;color:#111}table{width:100%;border-collapse:collapse;margin:12px 0}td,th{border:1px solid #ddd;padding:8px;text-align:right}h2{margin-top:0}</style></head><body><div style="font-weight:800;letter-spacing:.08em;margin-bottom:18px;">GORILLAS™ AGENCY</div>${body}<script>setTimeout(()=>print(),300)<\/script></body></html>`);
+  w.document.close();
+}
+function dealsTick(){
+  const now=Date.now(), H=36*3600000;
+  (STATE.deals||[]).forEach(d=>{
+    if(window.AGENCY_LIVE && !canEditDeal(d)) return;
+    d.flags=d.flags||{}; const who=d.ownerId;
+    const ping=(k, msg)=>{ if(d.flags[k]) return; d.flags[k]=nowIso(); if(who) notifyMember(who, msg); else pushNotification(null, ['ceo'], msg); };
+    if(d.status==='quote_sent' && now-Date.parse(d.quoteSentAt||0)>H) ping('fuQuote', `📞 تابع عرض ${d.company} — انرسل من يومين بدون رد.`);
+    if(d.status==='contract_sent' && now-Date.parse(d.contractSentAt||0)>H) ping('fuSign', `✍️ ${d.company} ما وقّع العقد للحين — ذكّره (الرابط من «العروض والعقود»).`);
+    if(d.status==='signed' && d.payment && d.payment.status==='لم يُرسل') ping('fuInv', `🧾 ${d.company} وقّع — أصدر الفاتورة وأرسل رابط الدفع.`);
+    if(d.status==='signed' && d.payment && ['مرسل','فشل'].includes(d.payment.status)){
+      if(now-Date.parse(d.payment.sentAt||0)>H) ping('fuPay', `💳 دفعة ${d.company} ما وصلت — تابع معه اليوم.`);
+      if(d.startDate && today()>=d.startDate && d.payment.status!=='متأخر'){ d.payment.status='متأخر'; dealLog(d,'الدفعة متأخرة — الشغل ما يبدأ'); pushNotification(null, ['ceo'], `⛔ ${d.company}: وصل تاريخ البداية ${d.startDate} والدفعة ما وصلت — الشغل ما يبدأ.`); }
+    }
+    if(['draft','quote_sent'].includes(d.status) && d.validUntil && today()>d.validUntil && !d.flags.expired){ d.flags.expired=nowIso(); if(who) notifyMember(who, `⌛ عرض ${d.company} انتهت صلاحيته — جدّده أو سجّله خسارة.`); }
+  });
+  saveBiz('deals');
+}
+function dealRow(d){
+  const t=dealTotals(d), step=DEAL_STEPS.find(s=>s.k===d.status)||DEAL_STEPS[0], ed=canEditDeal(d), open=STATE.dealOpen===d.id, locked=['contract_sent','signed','paid','active'].includes(d.status);
+  const payBadge=d.payment&&d.payment.status!=='لم يُرسل'? `<span class="badge ${d.payment.status==='مدفوع'?'client-visible':(['فشل','متأخر'].includes(d.payment.status)?'risk':'internal')}">💳 ${d.payment.status}</span>` : '';
+  const head=`<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; cursor:pointer;" onclick="STATE.dealOpen=STATE.dealOpen==='${d.id}'?null:'${d.id}'; render();"><div><b>${esc(d.company||'بدون اسم')}</b> <span class="hint">${esc(d.contactName||'')} · ${esc(memberName(d.ownerId))}</span><br/><span class="hint">${esc(t.label)} · ${t.first} ${BILLING.currency}${d.discountStatus==='pending'?' · <b style="color:var(--danger);">خصم بانتظار CEO</b>':''}</span></div><div><span class="badge ${d.status==='lost'?'risk':(['paid','active'].includes(d.status)?'client-visible':'internal')}">${step.t}</span> ${payBadge}</div></div>`;
+  if(!open) return `<div class="card" style="padding:12px 14px;">${head}</div>`;
+  const dis=(!ed||locked)?'disabled':'';
+  const f=(k,label,type,extra)=>`<div class="field"><label>${label}</label><input ${dis} type="${type||'text'}" value="${esc(d[k]??'')}" ${extra||''} onchange="setDealField('${d.id}','${k}',this.value)"/></div>`;
+  return `<div class="card">${head}
+    <div class="lead-track" style="display:flex; gap:4px; flex-wrap:wrap; margin:10px 0;">${DEAL_STEPS.filter(s=>s.k!=='lost').map((s,i)=>{ const idx=DEAL_STEPS.findIndex(x=>x.k===d.status); return `<span class="badge ${i<idx?'client-visible':(i===idx?'internal':'')}" style="${i>idx?'opacity:.45;':''}">${i+1}. ${s.t}</span>`; }).join('')}</div>
+    <div class="form-grid">${f('company','الشركة')}${f('contactName','اسم المسؤول')}${f('phone','واتساب','tel')}${f('email','الإيميل','email')}
+      <div class="field"><label>الباقة</label><select ${dis} onchange="setDealField('${d.id}','package',this.value)">${PACKAGE_KEYS.map(k=>`<option value="${k}" ${d.package===k?'selected':''}>${PACKAGES[k].label}</option>`).join('')}</select></div>
+      <div class="field"><label>عرض جاهز (اختياري)</label><select ${dis} onchange="setDealField('${d.id}','offerKey',this.value)"><option value="">— بدون —</option>${(fin().offers||[]).filter(o=>o.active!==false).map(o=>`<option value="${o.key}" ${d.offerKey===o.key?'selected':''}>${esc(o.label)} (${o.total})</option>`).join('')}</select></div>
+      ${f('monthlyPrice','الرسوم الشهرية ('+BILLING.currency+')','number','step="1" min="0"')}${f('months','مدة العقد (شهور)','number','min="1"')}${f('discountPct','خصم أول شهر %','number','min="0" max="100"')}${f('startDate','تاريخ البداية','date')}${f('validUntil','العرض ساري حتى','date')}${f('services','خدمات / ملاحظات')}</div>
+    ${d.discountStatus==='pending'&&can('approveDiscount')?`<div class="gate-box">خصم ${d.discountPct}% بانتظارك <button class="btn btn-sm btn-success" onclick="approveDealDiscount('${d.id}',true)">موافقة</button> <button class="btn btn-sm btn-ghost" onclick="approveDealDiscount('${d.id}',false)">رفض</button></div>`:''}
+    ${d.status==='signed'||d.status==='paid'||d.status==='active'?`<div class="ready-box" style="margin:8px 0;">✍️ وقّعه <b>${esc(d.signedName||'')}</b> — ${d.signedAt?esc(new Date(d.signedAt).toLocaleString('ar-KW-u-nu-latn')):''} · نسخة مقفلة (بصمة ${esc(d.contractHash||'')})</div>`:''}
+    ${d.status==='contract_sent'?`<p class="hint">رابط التوقيع: <span class="mono" style="font-size:11px; word-break:break-all;">${esc(signUrl(d))}</span>${d.viewedAt?' · 👀 فتحه العميل '+kwDay(d.viewedAt)+' '+kwClock(d.viewedAt):' · ما فتحه بعد'}</p>`:''}
+    ${d.status==='signed'?`<div class="form-grid"><div class="field"><label>رابط الدفع (من شركة رابط الدفع)</label><input id="dl-paylink-${d.id}" value="${esc((d.payment&&d.payment.link)||'')}" placeholder="https://..."/></div></div>`:''}
+    ${d.payment && ['مرسل','فشل','متأخر'].includes(d.payment.status)?`<div class="gate-box" style="margin:8px 0;"><b>💳 متابعة الدفع (${esc(d.invoiceNo)} · ${d.payment.amount} ${BILLING.currency})</b> — ${esc(d.payment.status)} · انرسل ${d.payment.sentAt?kwDay(d.payment.sentAt):''}
+      ${ed||canLedger()?`<div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-top:6px;"><label class="hint" style="margin:0;">وصل يوم <input type="date" id="dl-paidon-${d.id}" value="${today()}" max="${today()}" style="width:auto;"/></label><select id="dl-acc-${d.id}" style="width:auto;"><option value="gateway">رابط الدفع / KNET</option><option value="bank">تحويل بنكي</option></select><button class="btn btn-sm btn-success" onclick="setDealPayStatus('${d.id}','مدفوع')">✅ وصل الدفع</button><button class="btn btn-sm btn-ghost" onclick="setDealPayStatus('${d.id}','فشل')">✕ فشل الدفع</button><button class="btn btn-sm btn-ghost" onclick="issueDealInvoice('${d.id}')">📲 إعادة إرسال الرابط</button></div>`:''}</div>`:''}
+    <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;">
+      ${ed&&['draft','quote_sent'].includes(d.status)?`<button class="btn btn-sm btn-ghost" onclick="sendDealQuote('${d.id}')">📲 إرسال عرض السعر</button><button class="btn btn-sm" onclick="sendDealContract('${d.id}')">✍️ إرسال العقد للتوقيع</button>`:''}
+      ${ed&&d.status==='contract_sent'?`<button class="btn btn-sm btn-ghost" onclick="sendDealContract('${d.id}')">📲 ذكّره بالتوقيع</button>`:''}
+      ${ed&&d.status==='signed'&&(!d.payment||d.payment.status==='لم يُرسل')?`<button class="btn btn-sm" onclick="issueDealInvoice('${d.id}')">🧾 إصدار الفاتورة + إرسال رابط الدفع</button>`:''}
+      ${d.status==='paid'?`<button class="btn btn-sm btn-success" onclick="dealToClient('${d.id}')">🚀 تحويل لعميل وبدء التشغيل</button>`:''}
+      <button class="btn btn-sm btn-ghost" onclick="printDealDoc('${d.id}','quote')">🖨 العرض</button>
+      ${d.contractText?`<button class="btn btn-sm btn-ghost" onclick="printDealDoc('${d.id}','contract')">🖨 العقد</button>`:''}
+      ${d.invoiceNo?`<button class="btn btn-sm btn-ghost" onclick="printDealDoc('${d.id}','invoice')">🖨 الفاتورة</button>`:''}
+      ${ed&&!['paid','active','lost'].includes(d.status)?`<button class="btn btn-sm btn-danger-ghost" onclick="markDealLost('${d.id}')">خسرناه</button>`:''}
+    </div>
+    ${d.history&&d.history.length?`<details style="margin-top:8px;"><summary class="hint">السجل (${d.history.length})</summary>${d.history.slice().reverse().map(h=>`<div class="hint">${kwDay(h.at)} ${kwClock(h.at)} — ${esc(h.what)} (${esc(h.by)})</div>`).join('')}</details>`:''}
+  </div>`;
+}
+function renderDealsTab(){
+  if(!canDeals()) return '<div class="empty">🔒</div>';
+  dealsTick();
+  const mine=STATE.leadScope==='mine' && STATE.currentMemberId;
+  const D=(STATE.deals||[]).filter(d=>!mine || d.ownerId===STATE.currentMemberId).sort((a,b)=>String(b.createdAt).localeCompare(String(a.createdAt)));
+  const act=D.filter(d=>!['lost','active'].includes(d.status));
+  const cnt=k=>act.filter(d=>d.status===k).length, pay=act.filter(d=>d.payment && ['مرسل','فشل','متأخر'].includes(d.payment.status));
+  return `<div class="grid-stats">${bizStat(cnt('quote_sent'),'عروض بانتظار الرد')}${bizStat(cnt('contract_sent'),'عقود بانتظار التوقيع', cnt('contract_sent')?'':'')}${bizStat(pay.length,'دفعات بانتظار الوصول', pay.some(d=>d.payment.status!=='مرسل')?'risk':'')}${bizStat(cnt('paid'),'جاهزة للتشغيل','ok')}</div>
+    <div class="notice-box">المسار: عرض سعر ← عقد يوقّعه العميل إلكترونياً (بشروط التوقيع والإلغاء) ← فاتورة + رابط دفع ← متابعة الدفع ← يتسجّل بالدفتر تلقائياً ← تحويل لعميل. النظام يذكّرك إذا تأخر الرد أو التوقيع أو الدفع.</div>
+    <div style="margin-bottom:10px;"><button class="btn btn-sm" onclick="newDealFromLead(null)">+ عرض سعر جديد</button> <span class="hint">أو من بطاقة أي عميل محتمل: «💼 عرض سعر»</span></div>
+    ${act.length? act.map(dealRow).join('') : '<div class="empty">ما فيه عروض مفتوحة</div>'}
+    ${D.length>act.length?`<details><summary class="hint">المغلقة (${D.length-act.length})</summary>${D.filter(d=>['lost','active'].includes(d.status)).map(dealRow).join('')}</details>`:''}`;
+}
+
+/* ---------- the client's signing page (no login): read → type name → draw → agree ---------- */
+var SIGN_TOKEN = (String(location.hash||'').match(/^#sign=([A-Za-z0-9_-]{16,80})/)||[])[1] || null;
+function signCfgUrl(){ const C=window.AGENCY_LIVE_CONFIG; return C && C.url && !/YOUR_/.test(C.url) ? C.url.replace(/\/$/,'')+'/functions/v1/contract-sign' : null; }
+async function signStart(){
+  STATE.loaded=true; STATE.sign={loading:true};
+  const url=signCfgUrl();
+  if(!url){ try{ await loadAll(); }catch(e){} const d=(STATE.deals||[]).find(x=>x.signToken===SIGN_TOKEN); STATE.sign= d? {deal:{company:d.company, contactName:d.contactName, contractText:d.contractText, status:d.status, signedAt:d.signedAt, signedName:d.signedName}} : {error:'الرابط غير صالح أو انتهى'}; if(d && !d.viewedAt){ d.viewedAt=nowIso(); saveBiz('deals'); } render(); return; }
+  try{ const r=await fetch(url+'?t='+encodeURIComponent(SIGN_TOKEN)); const j=await r.json(); STATE.sign= j.ok? {deal:j.deal} : {error: j.error==='expired'?'انتهت صلاحية الرابط — تواصل مع الوكالة':'الرابط غير صالح'}; }
+  catch(e){ STATE.sign={error:'تعذّر الاتصال — حدّث الصفحة'}; }
+  render();
+}
+function renderSignPage(){
+  const S=STATE.sign||{};
+  const wrap=b=>`<div style="max-width:760px; margin:24px auto; padding:0 16px; font-family:Tajawal,sans-serif;" dir="rtl"><div class="eyebrow" style="color:var(--accent); font-weight:800; letter-spacing:.1em; margin-bottom:10px;">GORILLAS™ AGENCY · توقيع العقد</div>${b}</div>`;
+  if(S.loading) return wrap('<div class="card"><div class="spinner"></div> جارِ تحميل العقد…</div>');
+  if(S.error) return wrap(`<div class="card"><h3>⚠️ ${esc(S.error)}</h3></div>`);
+  const d=S.deal||{};
+  if(S.done || d.status!=='contract_sent') return wrap(`<div class="card"><h3>✅ العقد موقّع</h3><p>وقّعه ${esc(d.signedName||S.name||'')}${d.signedAt?' — '+esc(new Date(d.signedAt).toLocaleString('ar-KW-u-nu-latn')):''}. شكراً لكم — بنرسل لكم الفاتورة ورابط الدفع على الواتساب.</p></div>`);
+  return wrap(`<div class="card"><h3>عقد ${esc(d.company||'')}</h3><pre style="white-space:pre-wrap; font-family:inherit; font-size:14px; line-height:1.9; max-height:55vh; overflow:auto; background:#fafafa; padding:12px; border-radius:10px;">${esc(d.contractText||'')}</pre>
+    <div class="field"><label>اكتب اسمك الكامل</label><input id="sg-name" value="${esc(d.contactName||'')}" autocomplete="name"/></div>
+    <div class="field"><label>ارسم توقيعك</label><canvas id="sg-pad" width="600" height="170" style="width:100%; max-width:600px; height:170px; border:1.5px dashed #bbb; border-radius:10px; touch-action:none; background:#fff;"></canvas><button class="btn btn-sm btn-ghost" onclick="signPadClear()" style="margin-top:4px;">مسح</button></div>
+    <label style="display:flex; gap:8px; align-items:flex-start; font-size:13.5px; margin:8px 0;"><input type="checkbox" id="sg-agree" style="width:auto; margin-top:4px;"/> قرأت العقد وشروط التوقيع والإلغاء وأوافق عليها، وتوقيعي هذا ملزم.</label>
+    <button class="btn" id="sg-btn" onclick="submitSignature()">✍️ أوافق وأوقّع</button></div>`);
+}
+function signPadInit(){
+  const c=document.getElementById('sg-pad'); if(!c || c.dataset.ready) return; c.dataset.ready='1';
+  const x=c.getContext('2d'); x.lineWidth=2.4; x.lineCap='round'; x.strokeStyle='#111'; let on=false, drawn=false;
+  const pos=e=>{ const r=c.getBoundingClientRect(), p=e.touches?e.touches[0]:e; return [(p.clientX-r.left)*c.width/r.width, (p.clientY-r.top)*c.height/r.height]; };
+  const down=e=>{ on=true; const [a,b]=pos(e); x.beginPath(); x.moveTo(a,b); e.preventDefault(); };
+  const move=e=>{ if(!on) return; const [a,b]=pos(e); x.lineTo(a,b); x.stroke(); drawn=true; c.dataset.drawn='1'; e.preventDefault(); };
+  const up=()=>{ on=false; };
+  c.addEventListener('pointerdown', down); c.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
+}
+function signPadClear(){ const c=document.getElementById('sg-pad'); if(!c) return; c.getContext('2d').clearRect(0,0,c.width,c.height); c.dataset.drawn=''; }
+async function submitSignature(){
+  const name=((document.getElementById('sg-name')||{}).value||'').trim(), c=document.getElementById('sg-pad'), agree=(document.getElementById('sg-agree')||{}).checked;
+  if(name.length<3){ alert('اكتب اسمك الكامل.'); return; }
+  if(!c || !c.dataset.drawn){ alert('ارسم توقيعك في المربع.'); return; }
+  if(!agree){ alert('وافق على الشروط أولاً.'); return; }
+  const sig=c.toDataURL('image/png'); const btn=document.getElementById('sg-btn'); if(btn){ btn.disabled=true; btn.textContent='جارِ الحفظ…'; }
+  const url=signCfgUrl();
+  if(!url){ const d=(STATE.deals||[]).find(x=>x.signToken===SIGN_TOKEN); if(!d || d.status!=='contract_sent'){ alert('الرابط غير صالح'); return; }
+    if(hashText(d.contractText||'')!==d.contractHash){ alert('تغيّر نص العقد — اطلب رابط جديد.'); return; }
+    Object.assign(d, {status:'signed', signedName:name, signature:sig, signedAt:nowIso(), signedUA:navigator.userAgent.slice(0,160)}); dealLog(d, 'وقّع العميل إلكترونياً: '+name);
+    pushNotification(null, ['ceo'], `✍️ ${d.company} وقّع العقد — أصدر الفاتورة ورابط الدفع.`); if(d.ownerId) notifyMember(d.ownerId, `✍️ ${d.company} وقّع العقد! أصدر الفاتورة وأرسل رابط الدفع الحين.`);
+    saveBiz('deals'); STATE.sign={done:true, deal:{signedName:name, signedAt:d.signedAt}}; render(); return; }
+  try{ const r=await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({t:SIGN_TOKEN, name, signature:sig, agree:true})}); const j=await r.json();
+    if(!j.ok){ alert(j.error==='already_signed'?'العقد موقّع مسبقاً.':'تعذّر الحفظ: '+(j.error||'')); if(btn){ btn.disabled=false; btn.textContent='✍️ أوافق وأوقّع'; } return; }
+    STATE.sign={done:true, deal:{signedName:name, signedAt:j.signedAt}}; render(); }
+  catch(e){ alert('تعذّر الاتصال — حاول مرة ثانية.'); if(btn){ btn.disabled=false; btn.textContent='✍️ أوافق وأوقّع'; } }
+}
+
 /* === expose handlers globally (preview sandboxes may wrap this script in a scope) === */
 try{ Object.assign(window, {appStore, makeAppStore, isAdmin, can, permOn, myNav, myHome, myPermOverrides, nextPerms, permChangedCount, permEditorHTML, adminOnlyCardHTML, credBoxHTML, copyCredMsg, makeMember, jobOpts, genTempPass, renderUsersDemo, demoUserCard, demoCreateUser, demoSetPerm, demoResetPerms, demoToggleLogin, renderMyPermsCard, renderNotifSettings, canEditTemplates, isDigital, clientTeamDepts, digitalSupervisionRows, ncRoles, rhythmOwnerRole, waLink, openWhatsApp, pulseDraft, sendPulse, saveExtras, extraLate, extraClientDate, extraInvoice, canManageExtras, addExtra, syncExtraInvoices, activateExtra, confirmExtraPayment, markExtraDone, cancelExtra, extrasTick, extraRow, renderClientExtras, renderMyExtras, renderPortalExtras, renderFinanceExtras, PACKAGE_KEYS, pkgPriceLabel, invDueText, bundleOf, bundleNote, notifyOnce, buildClient, addClientQuick, serviceTypeOf, activeOffers, offerTotals, clientMonthlyPrice, clientMonthlyValue, offerUntilText, createOfferBundle, ncDraft, ncSet, ncPackage, ncAutoTeam, ncService, ncServiceDetail, ncTeam, ncLead, ncReset, ncPricing, ncSummaryHTML, ncRefreshSummary, renderNewClientForm, renderContractCard, toggleClientSvc, setClientSvcDetail, setClientField, setSalesOwner, setContractRenew, setContractPrice, setOfferExtra, renderOffersAdmin, setOffer, renderCommissions, renderSourcesCard, fold, svgIcon, navModel, navLabel, toggleNav, initials, showToast, tidyChrome, multLegend, addBooking, addClient, addClientFile, addComment, addComplaint, addContentIdea, addFeedback, addFile, addFolder, addLead, addMember, addMetric, addNote, addPost, addTask, addTemplate, aiNextStep, analyzeCampaignRows, applyCeoDiscount, approveFile, approveReport, assignMember, autoDetectMapping, autoGenerateInvoices, barChartSVG, bookingDetailHTML, buildRecommendations, buildSystemPrompt, calShift, cancelInvoice, capacityBucket, changeAccountManager, changeFeedbackCategory, checklistComplete, clamp100, clientAvgNps, clientAvgStars, clientExpectedDates, clientFolders, clientPaymentState, clientTimeCost, clientTotalMinutes, closeClientPanel, completeBookingGate, completeClientApproval, completeFileGate, completeManagerApproval, completeManualGate, completeStage, computeHealth, confirmShootAppointment, confirmShootDone, convertCommentToTask, copyTemplate, currentKpiMonth, currentStage, cyclePostStatus, daysSince, daysSinceDue, decideDiscountRequest, deptLabel, discountTier, esc, feedbackCatLabel, first48Complete, fmtHours, fmtMinutes, folderPath, genCode, getMyPrefs, getStageSla, getSubTab, goLoginTab, handleCampaignUpload, healthBucket, healthScore, hoursSince, invoiceAmounts, isClientDelayReason, kpiBand, leaderboard, linkFileToStage, loadAll, logAudit, logKpi, logout, managerRevisionAction, markInvoicePaid, markNotifRead, memberClients, memberKpiBreakdown, memberKpiScore, memberName, memberProfitability, memberRevisionBreakdown, memberTotalMinutes, mergeDuplicateMembers, missingRequirements, monthStart, moveFile, normHeader, notifyClientOfDelay, nowIso, npsBand, numify, openClient, overdueHours, pauseTaskTimer, pauseTimeline, pipelineHTML, pkgPrice, printCampaignReport, promiseSheetEmpty, pushNotification, remapCampaignField, removeBooking, removeCampaignReport, removeClient, removeClientFile, removeComplaint, removeContentIdea, removeFeedback, removeFile, removeFolder, removeLead, removeMember, removeMetric, removePost, removeTask, removeTemplate, renameFile, renameFolder, render, renderAdmin, renderAdminSidebar, renderAlerts, renderApprovals, renderAuditTrail, renderBookingTab, renderBookings, renderCashFlow, renderChatTab, renderClientDetailPanel, renderClientPortal, renderClients, renderCommandCenter, renderCommentsTab, renderComplaints, renderContentBank, renderEscalations, renderFilesTab, renderFinance, renderFolderTree, renderHealthTab, renderKpi, renderLibrary, renderLogin, renderMetricsTab, renderNotifications, renderOnboardingTab, renderOpsReport, renderOverview, renderPackagesRef, renderPostsTab, renderProfitability, renderQuality, renderReportsHub, renderSOP, renderSales, renderSettings, renderTasksTab, renderTeam, renderTeamProfitability, renderTemplates, renderWorkflowTab, renderWorkload, requestClientRevision, requestReportRevision, resolveEscalation, resumeTimeline, revisionCauseLabel, roleLabelOrClient, runEscalationChecks, runPaymentChecks, salesDiscountBlock, saveAudit, saveBookings, saveCampaignNotes, saveCampaignReports, saveChats, saveClients, saveComments, saveCompensation, saveComplaints, saveContentBank, saveContentPlan, saveDelayNote, saveDiscounts, saveEscalations, saveFeedbackFields, saveFiles, saveHealthNote, saveInvoices, saveKpi, saveLeads, saveMetrics, saveNotifPrefs, saveNotifications, saveOnboarding, savePosts, savePromiseSheet, saveShootNote, saveTeam, saveTemplates, seedBookings, seedClients, seedLeads, seedTeam, selectBooking, sendChatMessage, setActiveCommentStage, setAdminTab, setBackup, setBkFilter, setBookingStatus, setClientAdBudget, setClientDeptTab, setClientExtraCosts, setClientPackage, setClientRevenue, setClientTab, setEscalationStatus, setFileVersion, setInvoiceAmount, setInvoiceLateReason, setInvoiceReceipt, setLeadStage, setMemberField, setMemberLoad, setMemberRate, setPhotographerLimit, setPortalTab, setSubTab, setTaskStatus, showPauseBox, skipStageRating, stageBaseline, stageColorAt, startNewMonthCycle, startTaskTimer, statusLabel, subTabsBar, submitClientComplaint, submitDiscountRequest, submitNps, submitStageRating, suggestFileName, suggestedCompensation, taskTotalMinutes, today, toggleChecklistItem, toggleClientAi, toggleFirst48, toggleFolder, togglePaymentHold, togglePrefChannel, togglePrefType, toggleRenewalDiscount, toggleVip, tryAdminLogin, tryClientLogin, onLoginRoleChange, can, myRole, myDept, isExec, visibleClients, myOpenStages, myTasks, myBookings, myWorkStats, quickActionsFor, renderMyWork, renderMyWorkRouter, renderPhotographerWS, renderDesignerWS, renderVideoEditorWS, renderMediaBuyerWS, renderCeoDashboard, renderTeamProfitabilityGuarded, saveShootBrief, shootBriefEmpty, uid, updateCampaignRec, updateCompensation, updateComplaint, updateTemplate, useSuggestion, validFileName, stageDone, canActOnStage, lockedGateHTML, addSchedPost, removeSchedPost, requestPause, decidePause, a11yLabelPass, fin, saveBiz, curMonth, monthAdd, monthsBack, quarterOf, quarterMonths, kd, pct, doneAt, pkgPieces, pkgReels, isFreelancer, memberSalary, memberMonthHours, memberHourCost, activeTeam, freelancerLines, expensesFor, clientRevenue, clientLaborCost, clientEconomics, pnl, budgetFor, varianceRows, breakEven, packageEconomics, unitMetrics, cashForecast, closeChecklist, closeMonth, addExpense, decideExpense, stopExpense, markFreelancerPaid, setFin, subscriptionsDue, workingDays, leaveDaysInMonth, onLeave, memberAvailHours, memberDemandHours, memberUtil, deptUtil, recordCapacity, hiringSignals, capacityHeadroom, suggestAssignee, applySuggestedAssignment, bottleneckReport, renewalRadar, addAccessGrant, revokeAccessGrant, autoRisks, addRisk, updateRisk, leaveBalance, requestLeave, decideLeave, kpiQuarterAvg, bonusMultiplier, quarterFinance, bonusPlan, approveBonus, saveCheckin, saveReview, toggleOnboard, offboardMember, submitSurvey, enps, saveMemberFile, openJob, addCandidate, moveCandidate, weeklyKey, weeklyReportTick, bizStat, bizTable, utilBadge, bizLeaderBanner, renderPnlCenter, memberEconomics, renderPeopleEconomics, renderOpsCenter, weeklyReportData, renderWeeklyReport, printWeeklyReport, renderHrCenter, renderMyHrPanel, renderSalesCapacityBanner, G, canGrowth, latestReports, pctDelta, deltaTxt, isAwarenessName, primaryResults, nameTokens, accountNameCheck, accountOwner, addLinkedAccount, markAccountLinked, removeLinkedAccount, setGrowth, clientReadiness, clientAudit, auditTask, windowMetrics, dayShift, addCampaignChange, recordChangeAfter, changeVerdict, reverseChange, changeForm, changeRow, changeReview, renderChangeReview, saveOutcomes, reportData, plainCommentary, saveReportNotes, reportGateProblem, renderPlainReport, renderPortalResults, waitingOnUs, renderWaiting, renderGrowthTab, renderAuditBoard, bonusTier, memberActivity, kpiQuarterDetail, memberBonusTarget, memberBonus, renderMyBonusCard, renderBonusAdmin, adsRhythmOn, adsOnly, AD, isWorkDay, weekStart, nowHourKw, rhythmOwner, setClientService, workDaysBack, dailyDone, weekChanges, rhythmStatus, rhythmCompliance, lastActivity, saveDailyCheck, saveNoChangeDecision, weeklyUpdateDraft, sendWeeklyUpdate, adsRhythmTick, rhythmStrip, dailyForm, renderAdsRhythmTab, renderAdsTimeline, renderPortalAdsActivity, renderMyAdsToday, renderAdsBoard, salesTargetFor, leadFirstTouch, salesKpi, checkLeadFollowups, touchLead, renderSalesKpiCard, setSalesTarget, LEAD_DEFAULTS, leadCfg, LEAD_PRI, LEAD_OBJECTIONS, LEAD_OUTCOMES, STAGE_EXIT, leadWaNumber, leadPhoneKey, leadIg, kwClock, kwDay, fmtMins, leadLastActivity, leadStageSince, leadWaiting, leadSalesPeople, canAssignLeads, leadSlaDue, leadPriorityOf, pickLeadOwner, leadDuplicate, leadFlags, leadSlaSweep, leadSlots, leadWaText, leadById, setLeadField, toggleLeadQual, logLeadActivity, confirmLeadLoss, leadToClient, leadScope, leadFilterSet, leadSearch, setLeadSetting, demoSampleLead, leadNewForm, renderLeadsToday, renderLeadsBoard, renderLeadsAll, leadCard, leadBody, leadTrackHTML, renderLeadsSpeedCard, renderLeadsLossCard, renderLeadsSetup, LEAD_STATUSES, LEAD_STATUS_LOST, leadStatusOf, leadStatusInfo, leadStatusFromStage, setLeadStatus, archiveLead, restoreLead, canEditLead, renderLeadsStatusCard}); }catch(e){ console.warn('export failed', e); }
 
+try{ Object.assign(window, {ymd, notifyMember, canLedger, KW_HOLIDAYS_DEFAULT, holidayList, isHoliday, holidayName, saveHolidays, addHoliday, removeHoliday, confirmHoliday, renderHolidaysCard, dueSoonUnpaid, holdCriticalStrip, holdBoard, holdExceptionForm, setInvoicePayLink, payMsgFor, sendPayLinkWa, clientDueUnpaid, holdExceptionActive, strictCollectionFrom, holdTeamRoles, holdNotice, holdBlocksStage, setHold, liftHold, grantHoldException, endHoldException, invoiceMonthsFor, adsBilledByAgency, asDay, dayFloor, invDueDate, daysSinceIssue, invIssueText, ledgerAccounts, accName, payAccountSelect, ledgerAdd, ledgerFromInvoice, ledgerApprove, ledgerReject, ledgerReverse, ledgerAddManual, ledgerTransfer, setAccountOpening, ledgerBalance, normDigits, parseAmt, parseAnyDate, parseCsvText, statementColumns, importStatementRows, importStatementFile, importStatementPaste, autoMatchBank, confirmBankSuggestion, resolveBankLine, ignoreBankLine, statementBalance, payrollMonth, payrollTotal, recordPayroll, financeTick, renderLedgerTab, incF, stdHours, clientPoints, roleFrac, monthCollected, memberBaseLoad, incentiveRows, breakEvenRevenue, leaderRows, computeIncentiveRun, toggleIncentiveOverload, toggleLeaderIncentive, approveIncentiveRun, markIncentivePaid, renderIncentiveAdmin, renderMyIncentiveCard, hiringAdvice, renderHiringAdvice, contractTerms, dealById, dealForClient, canDeals, canEditDeal, dealTotals, newDealFromLead, setDealField, approveDealDiscount, dealCheck, dealQuoteText, sendDealQuote, buildContractText, hashText, sendDealContract, issueDealInvoice, setDealPayStatus, dealMarkPaid, dealToClient, markDealLost, printDealDoc, dealsTick, dealRow, renderDealsTab, signStart, renderSignPage, signPadInit, signPadClear, submitSignature}); }catch(e){ console.warn('export (accounting) failed', e); }
 const __LIVE_CFG = window.AGENCY_LIVE_CONFIG; const __LIVE_ON = !!(__LIVE_CFG && __LIVE_CFG.url && !/YOUR_/.test(__LIVE_CFG.url));
-if(!__LIVE_ON) loadAll().catch(err=>{
+if(SIGN_TOKEN) signStart();
+else if(!__LIVE_ON) loadAll().catch(err=>{
   console.error('loadAll failed:', err);
   try{ STATE.loaded = true; if(!STATE.team||!STATE.team.length) STATE.team = seedTeam(); if(!STATE.clients) STATE.clients=[]; render(); }
   catch(e){ const r=document.getElementById('root'); if(r) r.innerHTML='<div style="padding:40px; font-family:sans-serif; text-align:center;">تعذّر تحميل النظام. حدّث الصفحة.</div>'; }
