@@ -1831,7 +1831,17 @@ function toggleRenewalDiscount(clientId){ if(!can('toggleBillingRule')){ alert('
 }
 /* agency invoices whose month has started and are still unpaid */
 function clientDueUnpaid(clientId){ return STATE.invoices.filter(i=>i.clientId===clientId && i.type==='agency' && !['مدفوعة','ملغاة'].includes(i.status) && !(i.bundleIdx>0) && daysSinceDue(i)>=0 && i.month>=strictCollectionFrom()); }
-function strictCollectionFrom(){ return (STATE.finSettings && STATE.finSettings.strictCollectionFrom) || '2027-01'; }
+function strictCollectionFrom(){ return (STATE.finSettings && STATE.finSettings.strictCollectionFrom) || FIN_DEFAULTS.strictCollectionFrom; }
+/* the one rule behind every stop warning: does this unpaid invoice really stop the work on its due day?
+   The billing month must be covered by the setting, and no CEO exception may still run on the due day.
+   A client's account cannot read the settings, so it uses the answer staff sessions keep on the invoice (no answer = no warning). */
+function autoStopOn(inv, c){
+  if(!inv || inv.type!=='agency') return false;
+  const e=c&&c.holdException; if(e && e.until && e.until>=ymd(invDueDate(inv))) return false;
+  if(window.AGENCY_LIVE && STATE.currentRole==='client') return !!(inv.flags && inv.flags.autoStop===true);
+  return inv.month>=strictCollectionFrom();
+}
+function markAutoStop(){ STATE.invoices.forEach(i=>{ if(i.type==='agency' && !['مدفوعة','ملغاة'].includes(i.status)){ i.flags=i.flags||{}; i.flags.autoStop = i.month>=strictCollectionFrom(); } }); }
 function holdExceptionActive(c){ const e=c&&c.holdException; return !!(e && e.until && e.until>=today()); }
 function holdTeamRoles(c){ return ['account_manager','media_buyer','designer','video_editor','photographer'].filter(r=>c.assigned && c.assigned[r]); }
 function holdNotice(c){ if(!c || !c.paymentHold) return '';
@@ -1887,22 +1897,23 @@ function toggleVip(clientId){ const c=STATE.clients.find(x=>x.id===clientId); if
 function runPaymentChecks(){
   let clientsChanged = false;
   const tomorrow = [];
+  markAutoStop();
   STATE.invoices.filter(i=>i.type==='agency' && i.status!=='مدفوعة' && i.status!=='ملغاة' && !(i.bundleIdx>0)).forEach(inv=>{
     const c = STATE.clients.find(x=>x.id===inv.clientId); if(!c) return;
     const d = daysSinceDue(inv), due = invDueText(inv);
     inv.flags = inv.flags || {};
     const a = invoiceAmounts(inv), tier = discountTier(inv, c);
-    const link = inv.paymentLink ? ` رابط الدفع: ${inv.paymentLink}` : '';
+    const link = inv.paymentLink ? ` رابط الدفع: ${inv.paymentLink}` : '', stop = autoStopOn(inv, c);
     if(d<0 && !inv.flags.issued){
       pushNotification(c.id, ['client'], tier.pct>0
-        ? `فاتورة ${inv.month} صدرت: ${a.base} ${BILLING.currency}. ادفع خلال يومين وتحصل على خصم 10%، أو قبل ${due} بخصم 5%. إذا ما وصل الدفع قبل ${due} يتوقف الشغل تلقائياً.${link}`
-        : `فاتورة ${inv.month} صدرت: ${a.total} ${BILLING.currency}. آخر موعد للدفع قبل ${due} — بعدها يتوقف الشغل تلقائياً لين يوصل الدفع.${link}`);
+        ? `فاتورة ${inv.month} صدرت: ${a.base} ${BILLING.currency}. ادفع خلال يومين وتحصل على خصم 10%، أو قبل ${due} بخصم 5%. ${stop?`إذا ما وصل الدفع قبل ${due} يتوقف الشغل تلقائياً.`:`من ${due} تصير الفاتورة متأخرة والمبلغ كامل بدون خصم.`}${link}`
+        : `فاتورة ${inv.month} صدرت: ${a.total} ${BILLING.currency}. آخر موعد للدفع قبل ${due} — ${stop?'بعدها يتوقف الشغل تلقائياً لين يوصل الدفع':'بعدها تصير الفاتورة متأخرة'}.${link}`);
       inv.flags.issued = true;
     }
-    if(d===-2 && !inv.flags.rem2){ pushNotification(c.id, ['client'], `تذكير: باقي يومين على بداية شهر ${inv.month}. ادفع قبل ${due}${tier.pct>0?' واستفد من خصم 5%':''} عشان ما يتوقف الشغل.${link}`); inv.flags.rem2 = true; }
+    if(d===-2 && !inv.flags.rem2){ pushNotification(c.id, ['client'], `تذكير: باقي يومين على بداية شهر ${inv.month}. ادفع قبل ${due}${tier.pct>0?' واستفد من خصم 5%':''} عشان ${stop?'ما يتوقف الشغل':'ما تصير الفاتورة متأخرة'}.${link}`); inv.flags.rem2 = true; }
     if(d===-1){
-      if(!inv.flags.rem1){ pushNotification(c.id, ['client'], `آخر تذكير: الشغل يتوقف تلقائياً بكرة (${due}) إذا ما وصل دفع فاتورة ${inv.month}.${link}`); inv.flags.rem1 = true; }
-      if(!inv.flags.ceoEve && !holdExceptionActive(c)){ tomorrow.push(c.company); inv.flags.ceoEve = true; }
+      if(!inv.flags.rem1){ pushNotification(c.id, ['client'], stop ? `آخر تذكير: الشغل يتوقف تلقائياً بكرة (${due}) إذا ما وصل دفع فاتورة ${inv.month}.${link}` : `آخر تذكير: فاتورة ${inv.month} مستحقة وما وصل دفعها. ادفع اليوم، ومن بكرة (${due}) تصير متأخرة.${link}`); inv.flags.rem1 = true; }
+      if(!inv.flags.ceoEve && stop){ tomorrow.push(c.company); inv.flags.ceoEve = true; }
     }
     if(d>=0){
       inv.status = 'متأخرة';
@@ -5967,7 +5978,7 @@ const FIN_DEFAULTS = {
   incentiveOverloadUtil: 1.20,     /* points above 120% of available hours need CEO approval */
   leaderIncentivePct: 0.03,        /* CEO and marketing manager: each gets 3% of collected revenue above break-even */
   adBudgetBilling: 'client_card',  /* client_card = the client pays Meta from their own card (no invoice) · agency = old separate ad invoice */
-  strictCollectionFrom: '2027-01', /* invoices from this month on: automatic stop on the month's first day unpaid */
+  strictCollectionFrom: '2027-02', /* invoices from this month on: automatic stop on the month's first day unpaid */
   payrollDay: 5,                   /* salaries are paid on this day of every month */
   incentivePayDay: 15,             /* points incentive: accrued in the work month, paid on this day of the next month */
 };
@@ -6196,8 +6207,11 @@ function setFin(path, val){
   if(!can('approveExpense')){ alert('الإعدادات المالية من صلاحية الرئيس التنفيذي فقط.'); return; }
   const keys=path.split('.'); let o=STATE.finSettings; while(keys.length>1) o=o[keys.shift()];
   const k=keys[0]; const n=parseFloat(val);
+  if(k==='strictCollectionFrom' && !/^20\d{2}-(0[1-9]|1[0-2])$/.test(String(val||''))){ alert('اكتب الشهر بهذا الشكل: 2027-02'); render(); return; }   /* some browsers show a plain text box here */
   o[k] = (val===''||val==null) ? null : ((isNaN(n) || /^\d{4}-\d{2}/.test(String(val)))? val : (['marginFloor','devBonusPct','collectionRate','varianceThreshold','incentivePct','incentiveBaseUtil','incentiveOverloadUtil','leaderIncentivePct'].includes(k) ? n/100 : n));
-  logAudit(null,'تعديل إعداد مالي', path+' = '+val); saveBiz('finSettings'); render();
+  logAudit(null,'تعديل إعداد مالي', path+' = '+val); saveBiz('finSettings');
+  if(k==='strictCollectionFrom' && can('manageInvoices')){ markAutoStop(); saveInvoices(); }
+  render();
 }
 function subscriptionsDue(days){
   const out=[], t=new Date(today());
@@ -6596,7 +6610,7 @@ function renderPnlCenter(){
       <p class="hint">الميزانية تظهر لك فقط — الموظف يرى مستهدفه ومستواه والنقاط المطلوبة للمستوى الأعلى.</p></div>
     <div class="card"><h3>💳 التحصيل والرواتب وحافز النقاط</h3><div class="form-grid">
       <div class="field"><label>ميزانية إعلانات العملاء</label><select onchange="setFin('adBudgetBilling', this.value)" ${can('approveExpense')?'':'disabled'}><option value="client_card" ${F.adBudgetBilling!=='agency'?'selected':''}>من بطاقة العميل مباشرة (بدون فاتورة)</option><option value="agency" ${F.adBudgetBilling==='agency'?'selected':''}>فاتورة منفصلة عن طريق الوكالة</option></select></div>
-      <div class="field"><label>الإيقاف التلقائي يبدأ من فواتير شهر</label><input type="month" value="${F.strictCollectionFrom||'2027-01'}" onchange="setFin('strictCollectionFrom', this.value)" ${can('approveExpense')?'':'disabled'}/></div>
+      <div class="field"><label>الإيقاف التلقائي يبدأ من فواتير شهر</label><input type="month" value="${strictCollectionFrom()}" onchange="setFin('strictCollectionFrom', this.value)" ${can('approveExpense')?'':'disabled'}/></div>
       <div class="field"><label>يوم صرف الرواتب</label>${inp('payrollDay',F.payrollDay)}</div>
       <div class="field"><label>يوم صرف حافز النقاط (الشهر التالي)</label>${inp('incentivePayDay',F.incentivePayDay)}</div>
       <div class="field"><label>قيمة النقطة % من حصة الدور</label>${inp('incentivePct',Math.round((F.incentivePct??0.2)*100))}</div>
@@ -7906,7 +7920,7 @@ function renderClientPortal(){
       const d = daysSinceDue(cur);
       const toggleOff = c.applyRenewalDiscount===false;
       const noDisc = toggleOff || BILLING.noDiscountPackages.includes(c.package) || cur.firstMonth || cur.fixedPrice;
-      const left10 = d<0 ? Math.min(BILLING.earlyDays - daysSinceIssue(cur), -d) : 0, left5 = d<0 ? -d : 0;
+      const stop = autoStopOn(cur, c), left10 = d<0 ? Math.min(BILLING.earlyDays - daysSinceIssue(cur), -d) : 0, left5 = d<0 ? -d : 0;
       curBlock = `
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
           <div><b style="font-size:15px;">${bnd?esc(cur.priceLabel||'العرض')+` (${bnd[0].month} → ${bnd[bnd.length-1].month})`:'فاتورة '+cur.month}</b><br/><span style="font-size:12px; color:var(--text-mute);">تاريخ الاستحقاق: ${invDueText(bnd?bnd[0]:cur)}${bnd?' · دفعة وحدة تغطي '+bnd.length+' شهور':''}</span></div>
@@ -7916,11 +7930,11 @@ function renderClientPortal(){
           ${left10>0?`<div class="disc-row"><b>🎉 خصم 10% متاح الآن</b><span class="mono">يتبقى ${left10} يوم</span></div>`:''}
           ${left10<=0 && left5>0?`<div class="disc-row"><b>⏳ خصم 5% متاح</b><span class="mono">يتبقى ${left5} يوم</span></div>`:''}
           ${left5<=0?`<div class="disc-row" style="color:var(--danger);"><b>انتهت فترة الخصم — المبلغ كامل</b><span></span></div>`:''}
-          ${left10>0?`<p class="hint" style="margin:6px 0 0;">ادفع خلال يومين من الفاتورة لتحصل على 10%، أو قبل ${invDueText(cur)} لتحصل على 5%. من أول يوم بالشهر تُحتسب القيمة كاملة ويتوقف الشغل لين يوصل الدفع.</p>`:(left5>0?`<p class="hint" style="margin:6px 0 0; color:var(--danger);">تنبيه: خصم 5% ينتهي قبل ${invDueText(cur)} — وبعدها يتوقف الشغل لين يوصل الدفع.</p>`:'')}
+          ${left10>0?`<p class="hint" style="margin:6px 0 0;">ادفع خلال يومين من الفاتورة لتحصل على 10%، أو قبل ${invDueText(cur)} لتحصل على 5%. من أول يوم بالشهر تُحتسب القيمة كاملة${stop?' ويتوقف الشغل لين يوصل الدفع':' والفاتورة تصير متأخرة'}.</p>`:(left5>0?`<p class="hint" style="margin:6px 0 0; color:var(--danger);">تنبيه: خصم 5% ينتهي قبل ${invDueText(cur)} — وبعدها ${stop?'يتوقف الشغل لين يوصل الدفع':'المبلغ كامل والفاتورة متأخرة'}.</p>`:'')}
         </div>`:''}
         ${noDisc && !toggleOff?`<p class="hint">${cur.fixedPrice?'سعر العرض ثابت — لا تنطبق عليه خصومات التجديد.':(cur.firstMonth?'لا تنطبق خصومات التجديد في أول شهر.':'باقة Basic لا تشملها خصومات التجديد.')}</p>`:''}
         ${a.discount>0 && toggleOff?`<p class="hint" style="color:var(--success);">خصم خاص معتمد من الإدارة مطبّق على هذه الفاتورة.</p>`:''}
-        ${cur.status==='متأخرة'||c.paymentHold?`<div class="risk-strip" style="margin-top:10px;">⛔ الخدمة موقوفة مؤقتاً لحين تأكيد الدفع — ترجع فوراً بعد وصول الدفعة.</div>`:(cur.status!=='مدفوعة'?`<p class="hint" style="color:var(--danger);">آخر موعد للدفع قبل ${invDueText(cur)} — من أول يوم بالشهر يتوقف الشغل تلقائياً لين يوصل الدفع.</p>`:'')}
+        ${c.paymentHold?`<div class="risk-strip" style="margin-top:10px;">⛔ الخدمة موقوفة مؤقتاً لحين تأكيد الدفع — ترجع فوراً بعد وصول الدفعة.</div>`:(cur.status==='متأخرة'?`<div class="risk-strip" style="margin-top:10px;">⚠️ فاتورة ${cur.month} متأخرة والمبلغ كامل مستحق الآن. ادفعوا اليوم وأرفقوا الإيصال للفريق.</div>`:(cur.status!=='مدفوعة'?`<p class="hint" style="color:var(--danger);">آخر موعد للدفع قبل ${invDueText(cur)}${stop?' — من أول يوم بالشهر يتوقف الشغل تلقائياً لين يوصل الدفع':' — بعدها تصير الفاتورة متأخرة'}.</p>`:''))}
         ${cur.status!=='مدفوعة' && cur.paymentLink?`<a class="btn btn-sm" href="${esc(cur.paymentLink)}" target="_blank" rel="noopener" style="margin-top:8px;">💳 ادفع الآن</a>`:''}
         <p class="hint">طرق الدفع: رابط الدفع / KNET · تحويل بنكي لحساب الشركة. بعد السداد يرجى إرفاق الإيصال للفريق.</p>`;
     }
@@ -8052,7 +8066,7 @@ function dueSoonUnpaid(days){
 }
 function holdCriticalStrip(){
   if(!(can('seePayments') || can('approveDiscount'))) return '';
-  const held=STATE.clients.filter(c=>c.paymentHold), eve=dueSoonUnpaid(1).map(i=>STATE.clients.find(c=>c.id===i.clientId)).filter(c=>c && !holdExceptionActive(c));
+  const held=STATE.clients.filter(c=>c.paymentHold), eve=dueSoonUnpaid(1).map(i=>{ const c=STATE.clients.find(x=>x.id===i.clientId); return autoStopOn(i,c)?c:null; }).filter(Boolean);
   if(!held.length && !eve.length) return '';
   return `<div class="critical-box" style="margin-bottom:12px;"><div class="critical-row"><div>${held.length?`🚨 <b>${held.length} عميل موقوف لعدم الدفع:</b> ${held.map(c=>esc(c.company)).join('، ')}`:''}${held.length&&eve.length?'<br/>':''}${eve.length?`⚠️ <b>يتوقفون بكرة إذا ما دفعوا اليوم:</b> ${eve.map(c=>esc(c.company)).join('، ')}`:''}</div>${myNav().includes('finance')?`<button class="btn btn-sm" onclick="setAdminTab('finance')">افتح الفوترة</button>`:''}</div></div>`;
 }
@@ -8062,7 +8076,7 @@ function holdBoard(){
   const days=c=>c.holdSince? Math.max(0, Math.floor((Date.now()-Date.parse(c.holdSince))/86400000)) : 0;
   return `<div class="card" style="border:1.5px solid var(--danger);"><h3>⛔ التحصيل اليوم</h3>
     ${held.length?`<div class="section-title" style="margin-top:0;">موقوفين لعدم الدفع (${held.length})</div>${held.map(c=>{ const inv=clientDueUnpaid(c.id)[0]; return `<div class="critical-row"><div><b>${esc(c.company)}</b> — ${inv?`فاتورة ${inv.month} · ${invoiceAmounts(inv).total} ${BILLING.currency}`:'إيقاف يدوي'} · موقوف من ${days(c)} يوم${c.holdAuto?' (تلقائي)':''}</div>${inv?`<button class="btn btn-sm btn-ghost" onclick="sendPayLinkWa('${inv.id}')">📲 ذكّر العميل</button>`:''}</div>`; }).join('')}`:''}
-    ${soon.length?`<div class="section-title">مستحقة قبل بداية الشهر — ما دفعت بعد (${soon.length})</div>${soon.map(i=>{ const c=STATE.clients.find(x=>x.id===i.clientId), a=invoiceAmounts(i); return `<div class="critical-row"><div><b>${c?esc(c.company):'—'}</b> — ${a.total} ${BILLING.currency} (${esc(a.label)}) · باقي ${-daysSinceDue(i)} يوم على الإيقاف${i.payLinkSentAt?' · الرابط مرسل '+kwDay(i.payLinkSentAt):' · <b style="color:var(--danger);">الرابط ما انرسل</b>'}</div><button class="btn btn-sm btn-ghost" onclick="sendPayLinkWa('${i.id}')">📲 ${i.payLinkSentAt?'ذكّر':'أرسل'} واتساب</button></div>`; }).join('')}`:''}
+    ${soon.length?`<div class="section-title">مستحقة قبل بداية الشهر — ما دفعت بعد (${soon.length})</div>${soon.map(i=>{ const c=STATE.clients.find(x=>x.id===i.clientId), a=invoiceAmounts(i); return `<div class="critical-row"><div><b>${c?esc(c.company):'—'}</b> — ${a.total} ${BILLING.currency} (${esc(a.label)}) · باقي ${-daysSinceDue(i)} يوم على ${autoStopOn(i,c)?'الإيقاف':'الاستحقاق'}${i.payLinkSentAt?' · الرابط مرسل '+kwDay(i.payLinkSentAt):' · <b style="color:var(--danger);">الرابط ما انرسل</b>'}</div><button class="btn btn-sm btn-ghost" onclick="sendPayLinkWa('${i.id}')">📲 ${i.payLinkSentAt?'ذكّر':'أرسل'} واتساب</button></div>`; }).join('')}`:''}
   </div>`;
 }
 function holdExceptionForm(c){
@@ -8079,8 +8093,8 @@ function payMsgFor(inv){
   const c=STATE.clients.find(x=>x.id===inv.clientId), a=invoiceAmounts(inv), t=discountTier(inv,c), due=invDueText(inv), d=daysSinceDue(inv);
   const lines=[`مرحباً ${c?(c.name||c.company):''}،`, `فاتورة Gorillas Agency لشهر ${inv.month}: ${a.base} ${BILLING.currency}.`];
   if(d<0 && t.pct>0) lines.push(`${t.pct>=BILLING.earlyPct?'ادفع خلال يومين من الفاتورة وتحصل على خصم 10%':'ادفع قبل '+due+' وتحصل على خصم 5%'} — المبلغ بعد الخصم ${a.total} ${BILLING.currency}.`);
-  if(d<0) lines.push(`آخر موعد قبل ${due}. من أول يوم بالشهر يتوقف الشغل تلقائياً لين يوصل الدفع.`);
-  else lines.push(`الفاتورة متأخرة والخدمة موقوفة لحين وصول الدفع — ترجع فوراً بعد التأكيد.`);
+  if(d<0) lines.push(`آخر موعد قبل ${due}.${autoStopOn(inv,c)?' من أول يوم بالشهر يتوقف الشغل تلقائياً لين يوصل الدفع.':' بعدها تصير الفاتورة متأخرة.'}`);
+  else lines.push(c&&c.paymentHold ? `الفاتورة متأخرة والخدمة موقوفة لحين وصول الدفع — ترجع فوراً بعد التأكيد.` : `الفاتورة متأخرة والمبلغ كامل مستحق الآن. نرجو السداد اليوم.`);
   if(inv.paymentLink) lines.push(`رابط الدفع: ${inv.paymentLink}`); else lines.push('الدفع بالتحويل البنكي لحساب الشركة، وأرسل لنا الإيصال هنا.');
   return lines.join('\n');
 }
