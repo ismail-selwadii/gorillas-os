@@ -993,15 +993,15 @@ function pkgPrice(key){
   return parseFloat((PACKAGES[key]?.price||'').replace(/[^0-9.]/g,'')) || 0;
 }
 function pkgPriceLabel(key){ const v=pkgPrice(key); return v? v+' '+BILLING.currency : 'السعر حسب الاتفاق'; }
-function monthStart(month){ const [y,m]=month.split('-').map(Number); return new Date(y, m-1, 1); }
+function monthStart(month){ const [y,m]=month.split('-').map(Number); return new Date(Date.UTC(y, m-1, 1)-KW_OFFSET); }
 /* day index since due date (due = 1st of month). 0 = due day itself */
-function asDay(x){ if(x && typeof x==='string' && x.length===10) return new Date(x+'T12:00:00'); return x ? new Date(x) : new Date(); }
-function dayFloor(x){ const d=asDay(x); d.setHours(0,0,0,0); return d; }
-function invDueDate(inv){ return inv.dueDate ? new Date(inv.dueDate+'T00:00:00') : monthStart(inv.month); }
+function asDay(x){ if(x && typeof x==='string' && x.length===10) return new Date(x+'T12:00:00+03:00'); return x ? new Date(x) : new Date(); }
+function dayFloor(x){ return new Date(dayOf(asDay(x).getTime())+'T00:00:00+03:00'); }
+function invDueDate(inv){ return inv.dueDate ? new Date(inv.dueDate+'T00:00:00+03:00') : monthStart(inv.month); }
 /* day index since due date (due = 1st of month). 0 = due day itself, negative = days before it */
 function daysSinceDue(inv, asOf){ return Math.floor((asDay(asOf).getTime() - invDueDate(inv).getTime())/86400000); }
 function daysSinceIssue(inv, asOf){ const s=inv.issuedAt||inv.createdAt; if(!s) return 0; return Math.floor((asDay(asOf).getTime() - dayFloor(s).getTime())/86400000); }
-function invIssueText(inv){ const s=inv.issuedAt||inv.createdAt; return s? dayFloor(s).toLocaleDateString('ar-KW-u-nu-latn') : '—'; }
+function invIssueText(inv){ const s=inv.issuedAt||inv.createdAt; return s? dayFloor(s).toLocaleDateString('ar-KW-u-nu-latn', {timeZone:'Asia/Kuwait'}) : '—'; }
 function invDueText(inv){ return inv.dueDate ? inv.dueDate.split('-').reverse().join('/') : ('1/'+inv.month.slice(5)+'/'+inv.month.slice(0,4)); }
 function bundleOf(inv){ return inv && inv.bundleId ? STATE.invoices.filter(i=>i.bundleId===inv.bundleId && i.status!=='ملغاة').sort((a,b)=>a.month.localeCompare(b.month)) : null; }
 function bundleNote(inv){ if(!inv || !inv.bundleId) return ''; const b=bundleOf(inv)||[]; return `ضمن ${inv.priceLabel||'عرض'} (${(inv.bundleIdx||0)+1}/${inv.bundleSize||b.length}) — المجموع ${inv.bundleTotal} ${BILLING.currency} يُدفع مقدماً مرة وحدة`; }
@@ -1139,7 +1139,14 @@ function jsq(v){ return String(v==null?'':v).replace(/[\\'"<>&\u0000-\u001f\u202
 function safeHref(u){ const t=String(u==null?'':u).trim(); let p=''; try{ p=new URL(t, 'https://x.invalid/').protocol; }catch(e){ return '#'; } return ['http:','https:','mailto:','tel:'].includes(p) ? esc(t) : '#'; }
 function daysSince(d){ if(!d) return 0; return Math.floor((Date.now()-new Date(d).getTime())/86400000); }
 function hoursSince(d){ if(!d) return 0; return (Date.now()-new Date(d).getTime())/3600000; }
-function today(){ return new Date().toISOString().slice(0,10); }
+/* a business day is a day in Kuwait (UTC+3, no summer time), whatever the device says. Moments are still stored in UTC: nowIso() */
+const KW_OFFSET=3*3600000;
+function dayOf(x){ if(typeof x==='string' && x.length<=10) return x; const t=typeof x==='number' ? x : Date.parse(x); return isFinite(t) ? new Date(t+KW_OFFSET).toISOString().slice(0,10) : ''; }
+function today(){ return dayOf(Date.now()); }
+/* the business month of a stored moment. Months that were over before this page went online keep what they always showed: nothing that was
+   reported or paid moves to another month (GA-026). The line is the start of the first month after the release */
+const KW_MONTHS_FROM=Date.parse('2027-01-01T00:00:00+03:00');
+function monthOf(x){ x=String(x||''); const t=x.length>10 ? Date.parse(x) : NaN; return (t<KW_MONTHS_FROM ? x : dayOf(x)).slice(0,7); }
 function nowIso(){ return new Date().toISOString(); }
 function deptLabel(key){ const d=DEPARTMENTS.find(x=>x.key===key); return d?d.label:key; }
 function memberName(id){ const m=STATE.team.find(x=>x.id===id); return m?m.name:'—'; }
@@ -1222,7 +1229,7 @@ function stageBaseline(client, stage){
   if(stage.slaBaseline==='shoot_completed' && client.shootCompletedAt) return client.shootCompletedAt;
   if(stage.slaBaseline==='shoot_completed' && client.confirmedShootDate) return client.confirmedShootDate;
   if(stage.slaBaseline==='shoot_date' && client.confirmedShootDate) return client.confirmedShootDate;
-  if(stage.slaBaseline==='month_start'){ const d=new Date(); return new Date(d.getFullYear(), d.getMonth(), 1).toISOString(); }
+  if(stage.slaBaseline==='month_start') return monthStart(curMonth()).toISOString();
   return client.stageChangedAt;
 }
 function stageColorAt(client, idx){
@@ -1320,7 +1327,7 @@ function setActiveCommentStage(key){ STATE.activeCommentStage = key; render(); }
 /* the months a client should already have an invoice for: this month, plus next month from 5 days before it starts */
 function invoiceMonthsFor(c){
   const cur = curMonth(), nxt = monthAdd(cur, 1), ct = c.contract;
-  const due = (ct && nxt===ct.startMonth && ct.start) ? new Date(ct.start+'T00:00:00') : monthStart(nxt);
+  const due = (ct && nxt===ct.startMonth && ct.start) ? new Date(ct.start+'T00:00:00+03:00') : monthStart(nxt);
   return Math.round((due - dayFloor())/86400000) <= BILLING.issueDaysBefore ? [cur, nxt] : [cur];
 }
 function adsBilledByAgency(){ return !!(STATE.finSettings && STATE.finSettings.adBudgetBilling==='agency'); }
@@ -1841,7 +1848,7 @@ function strictCollectionFrom(){ return (STATE.finSettings && STATE.finSettings.
    A client's account cannot read the settings, so it uses the answer staff sessions keep on the invoice (no answer = no warning). */
 function autoStopOn(inv, c){
   if(!inv || inv.type!=='agency') return false;
-  const e=c&&c.holdException; if(e && e.until && e.until>=ymd(invDueDate(inv))) return false;
+  const e=c&&c.holdException; if(e && e.until && e.until>=dayOf(invDueDate(inv).getTime())) return false;
   if(window.AGENCY_LIVE && STATE.currentRole==='client') return !!(inv.flags && inv.flags.autoStop===true);
   return inv.month>=strictCollectionFrom();
 }
@@ -2159,7 +2166,7 @@ function clientExpectedDates(c){
     } else {
       cursor = new Date(cursor.getTime() + sla*3600000);
     }
-    out.push({stage:s, status: i===c.stageIndex?'current':'upcoming', expected: cursor.toISOString().slice(0,10)});
+    out.push({stage:s, status: i===c.stageIndex?'current':'upcoming', expected: dayOf(cursor.getTime())});
   });
   return out;
 }
@@ -3000,7 +3007,7 @@ function setOffer(i, f, v){
 function renderCommissions(month){
   const F=fin(), rate=Number(F.salesCommissionPct)||0, scope=F.commissionScope==='all'?'all':'first';
   const rows={};
-  STATE.invoices.filter(i=>i.type==='agency' && i.status==='مدفوعة' && i.paidAt && i.paidAt.slice(0,7)===month).forEach(i=>{
+  STATE.invoices.filter(i=>i.type==='agency' && i.status==='مدفوعة' && i.paidAt && monthOf(i.paidAt)===month).forEach(i=>{
     const c=STATE.clients.find(x=>x.id===i.clientId); if(!c || !c.salesOwner) return;
     if(scope==='first' && !i.firstPayment) return;
     const r = rows[c.salesOwner] = rows[c.salesOwner] || {amt:0, items:[]};
@@ -3050,7 +3057,7 @@ function syncExtraInvoices(){
   (STATE.extras||[]).forEach(x=>{
     const inv=STATE.invoices.find(i=>i.type==='extra' && i.extraId===x.id);
     if(x.status==='awaiting_payment' && !inv){
-      STATE.invoices.push({id:uid('inv'), clientId:x.clientId, month:(x.createdAt||nowIso()).slice(0,7), type:'extra', extraId:x.id, baseAmount:Number(x.price)||0, status:'غير مدفوعة',
+      STATE.invoices.push({id:uid('inv'), clientId:x.clientId, month:monthOf(x.createdAt||nowIso()), type:'extra', extraId:x.id, baseAmount:Number(x.price)||0, status:'غير مدفوعة',
         firstMonth:false, fixedPrice:true, priceLabel:'خدمة إضافية: '+x.title, dueDate:today(), paidAt:null, receiptLink:'', ceoDiscountPct:0, appliedDiscountPct:0, appliedDiscountLabel:'', lateReason:'', createdAt:nowIso()});
       changed=true;
     }
@@ -3111,7 +3118,7 @@ function extraRow(x, opts){
   return `<div class="ex-row ${late?'ex-late':''}">
     <div class="ex-head"><div><b>${esc(x.title)}</b>${opts&&opts.showClient?` · <span class="hint" style="margin:0;">${esc(x.clientName)}</span>`:''}${x.details?`<div class="hint" style="margin:2px 0 0;">${esc(x.details)}</div>`:''}</div>
       <span class="badge ${late?'risk':esc(st.cls)}">${esc(st.i)} ${late?'متأخرة':esc(st.t)}</span></div>
-    <div class="ex-meta"><span>👤 ${esc(memberName(x.memberId))}</span><span>⏱ ${esc(x.days)} يوم${x.deadline?' · التسليم قبل <b>'+esc(x.deadline)+'</b>':' من تأكيد الدفع'}</span>${money?`<span>💵 ${kd(x.price)}${inv?' · فاتورة '+(inv.status==='مدفوعة'?'مدفوعة':'بانتظار الدفع'):''}</span>`:''}${x.doneAt?`<span>✅ ${esc(x.doneAt.slice(0,10))}${x.deliveryNote?' — '+esc(x.deliveryNote):''}</span>`:''}</div>
+    <div class="ex-meta"><span>👤 ${esc(memberName(x.memberId))}</span><span>⏱ ${esc(x.days)} يوم${x.deadline?' · التسليم قبل <b>'+esc(x.deadline)+'</b>':' من تأكيد الدفع'}</span>${money?`<span>💵 ${kd(x.price)}${inv?' · فاتورة '+(inv.status==='مدفوعة'?'مدفوعة':'بانتظار الدفع'):''}</span>`:''}${x.doneAt?`<span>✅ ${esc(dayOf(x.doneAt))}${x.deliveryNote?' — '+esc(x.deliveryNote):''}</span>`:''}</div>
     <div class="ex-actions">
       ${x.status==='awaiting_payment'&&can('manageInvoices')?`<button class="btn btn-sm btn-success" onclick="confirmExtraPayment('${jsq(x.id)}')">✅ تأكيد دفع العميل</button>`:''}
       ${x.status==='awaiting_payment'&&!can('manageInvoices')?`<span class="hint" style="margin:0;">لا يبدأ التنفيذ قبل تأكيد الدفع من المالية.</span>`:''}
@@ -3144,7 +3151,7 @@ function renderPortalExtras(c){
   if(!list.length) return '';
   return `<div class="card"><h3>🧩 خدماتكم الإضافية</h3>${list.map(x=>`<div style="display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px;">
     <span><b>${esc(x.title)}</b>${x.details?' — '+esc(x.details):''}</span>
-    <span>${x.status==='awaiting_payment'?`💳 بانتظار الدفع — ${kd(x.price)} · نبدأ مباشرة بعد الدفع`:(x.status==='in_progress'?`⏳ قيد التنفيذ — التسليم المتوقع ${esc(extraClientDate(x))}`:`✅ تم التسليم ${esc((x.doneAt||'').slice(0,10))}`)}</span></div>`).join('')}</div>`;
+    <span>${x.status==='awaiting_payment'?`💳 بانتظار الدفع — ${kd(x.price)} · نبدأ مباشرة بعد الدفع`:(x.status==='in_progress'?`⏳ قيد التنفيذ — التسليم المتوقع ${esc(extraClientDate(x))}`:`✅ تم التسليم ${esc(dayOf(x.doneAt||''))}`)}</span></div>`).join('')}</div>`;
 }
 function renderFinanceExtras(){
   const inv=STATE.invoices.filter(i=>i.type==='extra' && i.status!=='ملغاة').sort((a,b)=>(b.createdAt||'').localeCompare(a.createdAt||''));
@@ -3669,7 +3676,7 @@ function addLead(){
   const own=g('nl-owner'); l.ownerId = own==='__auto__' ? pickLeadOwner() : (own||null);
   if(myRole()==='sales' && !canAssignLeads() && own==='__auto__' && !l.ownerId) l.ownerId=STATE.currentMemberId;
   l.assignedBy = own==='__auto__'?(leadCfg().assignMode):'manual'; l.assignedAt=nowIso();
-  l.slaDue=leadSlaDue(Date.now()); l.nextFollowUp=l.slaDue.slice(0,10); l.dupOf=leadDuplicate(l);
+  l.slaDue=leadSlaDue(Date.now()); l.nextFollowUp=dayOf(l.slaDue); l.dupOf=leadDuplicate(l);
   if(l.dupOf && l.dupOf.kind==='lead' && l.dupOf.open && l.dupOf.ownerId && own==='__auto__') l.ownerId=l.dupOf.ownerId;
   STATE.leads.unshift(l); saveLeads();
   if(l.ownerId && l.ownerId!==STATE.currentMemberId) pushNotification(null, ['sales'], `📥 عميل محتمل جديد (${l.priority}): ${l.name}${l.company?' — '+l.company:''} — مسند لك. تواصل قبل ${kwClock(l.slaDue)}.`, l.ownerId);
@@ -3780,7 +3787,7 @@ function demoSampleLead(){
   const l={id:uid('ld_t'), test:true, name:n+' (تجريبي)', company:c, phone:'9655'+String(Math.floor(1000000+Math.random()*8999999)), email:'', instagram:'https://instagram.com/gorillas_test_'+Math.floor(100+Math.random()*900), industry:ind, service:'إدارة إعلانات', startWhen:'فوراً', answers:{'كم فرع عندك؟':'2'},
     source:'إعلان ممول للوكالة (Meta / Google)', sourceDetail:{channel:'Meta Lead Ads', campaign:'PROSPECTING | LEADS | ABO', ad:'تجربة', form:'فورم تجريبي'}, stage:LEAD_STAGES[0], status:'جديد', value:'', score:50, date:today(), createdAt:nowIso(),
     history:[{stage:LEAD_STAGES[0], at:nowIso()}], touches:[], activities:[], missed:[], qual:{}, notes:'', nextStep:'أول تواصل — اتصال أو واتساب'};
-  l.priority=leadPriorityOf(l); l.ownerId=pickLeadOwner(); l.assignedBy=leadCfg().assignMode; l.assignedAt=nowIso(); l.slaDue=leadSlaDue(Date.now()); l.nextFollowUp=l.slaDue.slice(0,10);
+  l.priority=leadPriorityOf(l); l.ownerId=pickLeadOwner(); l.assignedBy=leadCfg().assignMode; l.assignedAt=nowIso(); l.slaDue=leadSlaDue(Date.now()); l.nextFollowUp=dayOf(l.slaDue);
   STATE.leads.unshift(l); saveLeads(); showToast('📥 وصل عميل تجريبي'+(l.ownerId?' — مسند لـ '+memberName(l.ownerId):'')); render();
 }
 
@@ -4022,8 +4029,8 @@ function renderSales(){
   const open=L.filter(l=>LEAD_OPEN(l.stage)), waiting=open.filter(leadWaiting), late=waiting.filter(l=>l.slaDue && Date.parse(l.slaDue)<Date.now());
   const due=open.filter(l=>!leadWaiting(l) && l.nextFollowUp && l.nextFollowUp<=today());
   const unassigned=STATE.leads.filter(l=>!l.archived && LEAD_OPEN(l.stage) && !l.ownerId);
-  const wonM=L.filter(l=>l.stage==='تم البيع' && (l.wonAt||'').slice(0,7)===curMonth());
-  const createdM=L.filter(l=>(l.createdAt||'').slice(0,7)===curMonth() && l.firstContactAt);
+  const wonM=L.filter(l=>l.stage==='تم البيع' && monthOf(l.wonAt||'')===curMonth());
+  const createdM=L.filter(l=>monthOf(l.createdAt||'')===curMonth() && l.firstContactAt);
   const avgResp=createdM.length? Math.round(createdM.reduce((a,l)=>a+Math.max(0,(Date.parse(l.firstContactAt)-Date.parse(l.createdAt))/60000),0)/createdM.length) : null;
   const tabs=[{key:'today', label:'🔥 اليوم', badge:(waiting.length+due.length)||''},{key:'board', label:'🗂️ الحالات'},{key:'all', label:'📋 الكل'},{key:'kpi', label:'🎯 الأداء والمصادر'}, canDeals()&&{key:'deals', label:'💼 العروض والعقود', badge:(STATE.deals||[]).filter(d=>(!isSales||d.ownerId===STATE.currentMemberId) && (d.status==='signed' || (d.payment&&['فشل','متأخر'].includes(d.payment.status)))).length||''}, isAdmin()&&{key:'setup', label:'🔌 الربط والتوزيع'}].filter(Boolean);
   let cur=getSubTab('sales','today'); if(!tabs.some(t=>t.key===cur)){ cur='today'; STATE.subTab.sales='today'; }
@@ -4098,7 +4105,7 @@ function leadCard(l){
   const pri=LEAD_PRI[l.priority]||LEAD_PRI.P2, flags=leadFlags(l), open=LEAD_OPEN(l.stage), wa=leadWaNumber(l.phone);
   const search=[l.name,l.company,l.phone,l.instagram,l.email].join(' ').toLowerCase();
   const sum=`<span class="lead-sum">${leadStatusBadge(l)}<span class="badge ${esc(pri.c)}">${esc(pri.l)}</span><b>${esc(l.name)}</b>${l.company?`<span class="lead-co">— ${esc(l.company)}</span>`:''}
-    <span class="lead-meta">${esc(l.stage)} · ${l.ownerId?esc(memberName(l.ownerId)):'<b style="color:var(--danger)">بدون مسؤول</b>'}${l.test?' · تجريبي':''}${l.archived?' · 🗄 مؤرشف '+esc(String(l.archivedAt||'').slice(0,10)):''}</span>
+    <span class="lead-meta">${esc(l.stage)} · ${l.ownerId?esc(memberName(l.ownerId)):'<b style="color:var(--danger)">بدون مسؤول</b>'}${l.test?' · تجريبي':''}${l.archived?' · 🗄 مؤرشف '+esc(dayOf(String(l.archivedAt||''))):''}</span>
     ${flags.map(x=>`<span class="badge ${esc(x.c)}">${esc(x.t)}</span>`).join('')}</span>`;
   return `<div data-lsearch="${esc(search)}">${fold('ld-'+l.id, sum, leadBody(l, wa, open))}</div>`;
 }
@@ -4161,14 +4168,14 @@ function leadTrackHTML(k){ const o=LEAD_OBJECTIONS.find(x=>x.k===k); if(!o) retu
   return `<div class="gate-box" style="margin-top:8px;"><b>💡 كيف ترد على «${esc(o.l)}»</b><p style="margin:6px 0;">${esc(o.track)}</p><p class="hint" style="margin:0;">🚫 ${esc(o.dont)}</p></div>`; }
 function renderLeadsSpeedCard(){
   const ppl=leadSalesPeople(); if(!ppl.length) return '';
-  const rows=ppl.map(m=>{ const mine=STATE.leads.filter(l=>!l.archived && l.ownerId===m.id && (l.createdAt||'').slice(0,7)===curMonth());
+  const rows=ppl.map(m=>{ const mine=STATE.leads.filter(l=>!l.archived && l.ownerId===m.id && monthOf(l.createdAt||'')===curMonth());
     const touched=mine.filter(l=>l.firstContactAt), inSla=touched.filter(l=>!l.slaDue || l.firstContactAt<=l.slaDue);
     const avg=touched.length? Math.round(touched.reduce((a,l)=>a+Math.max(0,(Date.parse(l.firstContactAt)-Date.parse(l.createdAt))/60000),0)/touched.length):null;
     return `<tr><td>${esc(m.name)}</td><td>${mine.length}</td><td>${avg==null?'—':fmtMins(avg)}</td><td>${touched.length?Math.round(inSla.length/touched.length*100)+'%':'—'}</td><td>${mine.filter(leadWaiting).length}</td></tr>`; });
   return `<div class="card"><h3>⏱ سرعة الرد هذا الشهر</h3>${bizTable(['الموظف','وصلوا','متوسط أول تواصل','ضمن وقت الرد','ينتظرون الآن'], rows)}<p class="hint">العميل المحتمل الساخن يتواصل مع غيرنا بنفس الوقت — أول من يرد غالباً يكسب.</p></div>`;
 }
 function renderLeadsStatusCard(){
-  const A=STATE.leads.filter(l=>!l.archived), M=A.filter(l=>(l.createdAt||l.date||'').slice(0,7)===curMonth());
+  const A=STATE.leads.filter(l=>!l.archived), M=A.filter(l=>monthOf(l.createdAt||l.date||'')===curMonth());
   const cnt=(arr,x)=>arr.filter(l=>leadStatusOf(l)===x.s).length;
   const won=A.filter(l=>leadStatusOf(l)==='تم التوقيع').length, closed=A.filter(l=>!leadStatusInfo(leadStatusOf(l)).open).length;
   return `<div class="card"><h3>📊 حالات العملاء المحتملين</h3><p class="hint" style="margin-top:0;">${closed?'نسبة التوقيع من المغلقة: <b>'+Math.round(won/closed*100)+'%</b> · ':''}الكل ${A.length} · هذا الشهر ${M.length}</p>
@@ -6051,8 +6058,8 @@ function freelancerLines(month){
   STATE.clients.forEach(c=>{
     const ve=STATE.team.find(x=>x.id===c.assigned.video_editor), dg=STATE.team.find(x=>x.id===c.assigned.designer);
     const p=doneAt(c,'production'), d=doneAt(c,'design');
-    if(p && p.slice(0,7)===month && isFreelancer(ve)){ const n=Number((c.shootBrief||{}).videos)||pkgReels(c.package); if(n) lines.push({memberId:ve.id, clientId:c.id, kind:'مونتاج فيديو', ref:c.id+'-v', qty:n, rate:ve.perSessionCost||fin().videoEditRate}); }
-    if(d && d.slice(0,7)===month && isFreelancer(dg)) lines.push({memberId:dg.id, clientId:c.id, kind:'تصاميم', ref:c.id+'-d', qty:pkgPieces(c.package), rate:dg.perSessionCost||fin().designPieceRate});
+    if(p && monthOf(p)===month && isFreelancer(ve)){ const n=Number((c.shootBrief||{}).videos)||pkgReels(c.package); if(n) lines.push({memberId:ve.id, clientId:c.id, kind:'مونتاج فيديو', ref:c.id+'-v', qty:n, rate:ve.perSessionCost||fin().videoEditRate}); }
+    if(d && monthOf(d)===month && isFreelancer(dg)) lines.push({memberId:dg.id, clientId:c.id, kind:'تصاميم', ref:c.id+'-d', qty:pkgPieces(c.package), rate:dg.perSessionCost||fin().designPieceRate});
   });
   lines.forEach(l=>{ l.total=l.qty*l.rate; l.key=month+'|'+l.ref; l.paid=!!(STATE.freelancerPaid||{})[l.key]; });
   return lines;
@@ -6136,11 +6143,11 @@ function unitMetrics(){
   const m=curMonth(), p=pnl(m), n=STATE.clients.length;
   const arpa = n ? p.revenue/n : 0;
   const churned = (STATE.churnLog||[]).filter(x=>x.month===m).length;
-  const startCount = n + churned - STATE.clients.filter(c=>(c.createdAt||'').slice(0,7)===m).length;
+  const startCount = n + churned - STATE.clients.filter(c=>monthOf(c.createdAt||'')===m).length;
   const churnRate = startCount>0 ? churned/startCount : 0;
   const gm = p.revenue>0 ? p.grossProfit/p.revenue : 0;
   const ltv = churnRate>0 ? arpa*gm/churnRate : arpa*gm*24;   /* no churn yet → capped at 24 months */
-  const newClients = STATE.clients.filter(c=>(c.createdAt||'').slice(0,7)===m).length;
+  const newClients = STATE.clients.filter(c=>monthOf(c.createdAt||'')===m).length;
   const salesCost = activeTeam().filter(x=>x.role==='sales').reduce((a,x)=>a+memberSalary(x),0) + (p.byCat['تسويق الوكالة']||0);
   const cac = newClients ? salesCost/newClients : null;
   return {arpa, churned, churnRate, gm, ltv, ltvCapped: churnRate===0, newClients, salesCost, cac, ratio: cac? ltv/cac : null};
@@ -6221,7 +6228,7 @@ function subscriptionsDue(days){
   const out=[], t=new Date(today());
   STATE.expenses.filter(e=>e.cat==='اشتراكات' && e.status==='approved' && e.recurring && !e.end && e.renewalDay).forEach(e=>{
     let d=new Date(t.getFullYear(), t.getMonth(), e.renewalDay); if(d<t) d=new Date(t.getFullYear(), t.getMonth()+1, e.renewalDay);
-    const left=Math.round((d-t)/86400000); if(left<=days) out.push({e, date:d.toISOString().slice(0,10), left});
+    const left=Math.round((d-t)/86400000); if(left<=days) out.push({e, date:ymd(d), left});
   });
   return out.sort((a,b)=>a.left-b.left);
 }
@@ -7316,9 +7323,9 @@ function bonusTier(k){ return BONUS_TIERS.find(t=>k>=t.min) || {min:0, mult:0, l
 function bonusMultiplier(k){ return bonusTier(k).mult; }
 function memberActivity(memberId, month){
   const _m=STATE.team.find(x=>x.id===memberId);
-  if(_m && _m.role==='sales') return STATE.leads.filter(l=>l.ownerId===memberId && !l.archived && ((l.createdAt||l.date||'').slice(0,7)===month || (l.touches||[]).some(t=>t.slice(0,7)===month) || (l.history||[]).some(h=>(h.at||'').slice(0,7)===month))).length;
+  if(_m && _m.role==='sales') return STATE.leads.filter(l=>l.ownerId===memberId && !l.archived && (monthOf(l.createdAt||l.date||'')===month || (l.touches||[]).some(t=>monthOf(t)===month) || (l.history||[]).some(h=>monthOf(h.at||'')===month))).length;
   const ev=STATE.kpiEvents.filter(e=>e.memberId===memberId && e.month===month).length;
-  let st=0; STATE.clients.forEach(c=>WORKFLOW_STAGES.forEach(s=>{ const d=doneAt(c,s.key); if(d && d.slice(0,7)===month && c.assigned[s.ownerRole]===memberId) st++; }));
+  let st=0; STATE.clients.forEach(c=>WORKFLOW_STAGES.forEach(s=>{ const d=doneAt(c,s.key); if(d && monthOf(d)===month && c.assigned[s.ownerRole]===memberId) st++; }));
   return ev+st;
 }
 function kpiQuarterDetail(memberId, q){
@@ -7421,7 +7428,7 @@ function adsOnly(c){ return !!c && c.service==='ads_only'; }
 function AD(c){ if(!c.ads) c.ads={log:[], flags:{}}; c.ads.log=c.ads.log||[]; c.ads.flags=c.ads.flags||{}; return c.ads; }
 function isWorkDay(d){ const w=new Date(d).getDay(); return w!==5 && w!==6 && !isHoliday(String(d).slice(0,10)); }
 function weekStart(d){ const x=new Date(d||today()); x.setDate(x.getDate()-x.getDay()); return x.toISOString().slice(0,10); }   /* Sunday */
-function nowHourKw(){ return new Date().getHours(); }
+function nowHourKw(){ return new Date(Date.now()+KW_OFFSET).getUTCHours(); }
 function rhythmOwner(c, role){ return c.assigned[role] || (role==='account_manager'? c.assigned.media_buyer : c.assigned.account_manager) || null; }
 /* digital-package clients have no account manager: the media buyer owns the client touch-points too */
 function rhythmOwnerRole(c, k){ return k.owner==='account_manager' && !c.assigned.account_manager ? 'media_buyer' : k.owner; }
@@ -7459,7 +7466,7 @@ function rhythmStatus(c){
   // creative refresh
   const lastCr=(STATE.campaignChanges||[]).filter(x=>x.clientId===c.id && x.type==='إعلان جديد (Creative)').sort((a,b)=>b.date.localeCompare(a.date))[0];
   const age= lastCr? Math.floor((new Date(t)-new Date(lastCr.date))/86400000) : null;
-  const created=(c.createdAt||'').slice(0,10), clientAge = created? Math.floor((new Date(t)-new Date(created))/86400000) : 999;
+  const created=dayOf(c.createdAt||''), clientAge = created? Math.floor((new Date(t)-new Date(created))/86400000) : 999;
   out.creative = age!=null && age<=14 ? {s:'done', t:`آخر إعلان جديد قبل ${age} يوم`} : (age==null && clientAge<14 ? {s:'upcoming', t:'أول تجديد للإعلانات بعد أسبوعين من البداية'} : {s: age==null||age>17?'late':'due', t: age==null?'لا يوجد إعلان جديد مسجّل':`آخر إعلان جديد قبل ${age} يوم`});
   // monthly report for last month
   const pm=monthAdd(curMonth(),-1), hasFile=STATE.campaignReports.some(r=>r.clientId===c.id && r.month===pm), rn=G(c).reportNotes[pm];
@@ -7468,7 +7475,7 @@ function rhythmStatus(c){
   return out;
 }
 function rhythmCompliance(c, days){
-  const created=(c.createdAt||'').slice(0,10);
+  const created=dayOf(c.createdAt||'');
   const wd=workDaysBack(days||10).filter(d=>(d<today() || dailyDone(c,d)) && (!created || d>=created));
   const done=wd.filter(d=>dailyDone(c,d)).length;
   return {days:wd.length, done, rate: wd.length? Math.round(done/wd.length*100) : 100, dots: workDaysBack(days||10).reverse().map(d=>({d, ok:!!dailyDone(c,d), today:d===today(), pre:!!created && d<created}))};
@@ -7527,7 +7534,7 @@ function adsRhythmTick(){
   let dirty=false; const t=today(), h=nowHourKw(), dow=new Date(t).getDay(), ws=weekStart(t);
   STATE.clients.filter(adsRhythmOn).forEach(c=>{
     const A=AD(c), mb=rhythmOwner(c,'media_buyer'), am=rhythmOwner(c,'account_manager'), amRole=c.assigned.account_manager?'account_manager':'media_buyer';
-    const created=(c.createdAt||'').slice(0,10), since = created>RHYTHM_POLICY_SINCE ? created : RHYTHM_POLICY_SINCE;
+    const created=dayOf(c.createdAt||''), since = created>RHYTHM_POLICY_SINCE ? created : RHYTHM_POLICY_SINCE;
     const S=rhythmStatus(c);
     // 1) friendly reminders
     if(isWorkDay(t) && h>=10 && S.daily.s!=='done') notifyOnce(c.id, ['media_buyer'], `☕ تذكير ودّي (${t}): فحص حملات ${c.company} ينتظرك — 5 دقائق تكفي: الصرف ماشي؟ في إعلان مرفوض؟ تكلفة النتيجة؟ الدفع؟`);
@@ -7683,13 +7690,13 @@ function leadFirstTouch(l){ const h=(l.history||[]).find(x=>x.stage!==LEAD_STAGE
 function salesKpi(memberId, month){
   month=month||curMonth();
   const mine=STATE.leads.filter(l=>l.ownerId===memberId && !l.archived);
-  const won=mine.filter(l=>l.stage==='تم البيع' && (l.wonAt||'').slice(0,7)===month);
+  const won=mine.filter(l=>l.stage==='تم البيع' && monthOf(l.wonAt||'')===month);
   const wonValue=won.reduce((a,l)=>a+(parseFloat(l.value)||0),0), target=salesTargetFor(memberId);
   const A=Math.min(130, target? wonValue/target*100 : 0);
-  const created=mine.filter(l=>(l.createdAt||l.date||'').slice(0,7)===month);
+  const created=mine.filter(l=>monthOf(l.createdAt||l.date||'')===month);
   const fast=created.filter(l=>{ const ft=leadFirstTouch(l); return ft && (new Date(ft)-new Date(l.createdAt||l.date))/3600000<=24; });
   const S=created.length? fast.length/created.length*100 : 100;
-  const missed=mine.reduce((a,l)=>a+(l.missed||[]).filter(d=>d.slice(0,7)===month).length,0);
+  const missed=mine.reduce((a,l)=>a+(l.missed||[]).filter(d=>monthOf(d)===month).length,0);
   const F=Math.max(0, 100-missed*10);
   const good=won.filter(l=>{ const c=STATE.clients.find(x=>x.id===l.clientId) || STATE.clients.find(x=>x.company===l.company); if(!c) return true; const cx=STATE.complaints.some(x=>x.clientId===c.id && (x.category||'complaint')==='complaint' && x.date && (new Date(x.date)-new Date(l.wonAt))/86400000<=30); return !promiseSheetEmpty(c) && !cx; });
   const Q=won.length? good.length/won.length*100 : 100;
@@ -8312,7 +8319,7 @@ function ignoreBankLine(lineId){
 function statementBalance(key){ const ls=(STATE.bankLines||[]).filter(l=>l.account===key && l.balance!=null).sort((a,b)=>a.date.localeCompare(b.date)); const l=ls[ls.length-1]; return l? {date:l.date, balance:l.balance} : null; }
 
 /* ---------- payroll: the 5th of every month ---------- */
-function payrollMonth(){ const d=new Date(); return d.getDate()<= (fin().payrollDay||5)+10 ? monthAdd(curMonth(),-1) : curMonth(); }
+function payrollMonth(){ return Number(today().slice(8))<= (fin().payrollDay||5)+10 ? monthAdd(curMonth(),-1) : curMonth(); }
 function payrollTotal(){ return activeTeam().filter(m=>!isFreelancer(m)).reduce((a,m)=>a+memberSalary(m),0); }
 function recordPayroll(month){
   if(!can('approveExpense')){ alert('تسجيل صرف الرواتب من صلاحية «اعتماد المصروفات».'); return; }
@@ -8327,7 +8334,7 @@ function recordPayroll(month){
 
 /* ---------- daily finance tick: payroll reminder, incentive sheet day, unknown movements ---------- */
 function financeTick(){
-  const d=new Date().getDate(), F=fin(), mo=curMonth(), flags=STATE.finFlags||(STATE.finFlags={});
+  const d=Number(today().slice(8)), F=fin(), mo=curMonth(), flags=STATE.finFlags||(STATE.finFlags={});
   const pm=monthAdd(mo,-1);
   if(can('approveExpense') && d>=(F.payrollDay||5)-2 && d<=(F.payrollDay||5) && !(STATE.payrollRuns||{})[pm]){
     const total=payrollTotal(), bal=ledgerBalance('bank');
