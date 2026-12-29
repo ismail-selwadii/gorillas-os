@@ -38,13 +38,14 @@
 
   /* ---------- read everything this user is allowed to see (RLS filters on the server) ---------- */
   async function prefetch(){
-    const all=[]; let from=0; const step=1000;
+    const all=[], since=rtCount; let from=0; const step=1000;
     while(true){
-      const {data, error} = await sb.from('records').select('collection,id,data,seq').order('seq',{ascending:true}).range(from, from+step-1);
+      const {data, error} = await sb.from('records').select('collection,id,data,seq,updated_at').order('seq',{ascending:true}).range(from, from+step-1);
       if(error) throw error;
       all.push(...data); if(data.length<step) break; from+=step;
     }
     const cache={}; all.forEach(r=>{ (cache[r.collection]=cache[r.collection]||[]).push(r); });
+    rtKeep(cache, since);
     LIVE.cache = cache;
     const m = await sb.from('collections_meta').select('collection');
     LIVE.meta = new Set((m.data||[]).map(x=>x.collection));
@@ -78,48 +79,81 @@
       const h='h_'+hash(JSON.stringify(it)); seen[h]=(seen[h]||0)+1; return {id:h+'_'+seen[h], item:it};
     });
   }
-  async function writeRows(c, rows){ /* rows: [{id,data}] ; inserts new, updates existing */
+  /* The page fills the empty places of a customer file whenever somebody looks at it (G: growth, AD: the ads log). That is not an edit (GA-042): it was written back at the next save of any other file, over what a colleague had stored since.
+     The stored row gets the same filling on a copy. What comes out as the page has it was only looked at and stays as it is stored, so an edit is written without it and a file without an edit is not written */
+  const plain = v => JSON.stringify(v, (k,x)=> x && typeof x==='object' && !Array.isArray(x) ? Object.keys(x).sort().reduce((o,q)=>{ o[q]=x[q]; return o; },{}) : x);
+  function asEdited(c, was, now){
+    if(c!=='clients' || !was || JSON.stringify(now)===was) return now;
+    const raw=JSON.parse(was), seen=JSON.parse(was), out=Object.assign({}, now);
+    if(typeof G==='function') G(seen); if(typeof AD==='function') AD(seen);
+    Object.keys(seen).forEach(k=>{ if(plain(seen[k])===plain(raw[k]) || plain(seen[k])!==plain(now[k])) return; if(k in raw) out[k]=raw[k]; else delete out[k]; });
+    return out;
+  }
+  /* The same in three more lists (GA-044, GA-045). The page fills in an uploaded file and the settings of finance while it opens, and the database gives back the names inside a row in its own order. So one save rewrote every older file, the private part of the settings of finance and every salary, over what a colleague stored since. Two rows that say the same once the page has filled them in are the same row. */
+  const ALIKE = {salaries: r=>r, finSettings: finFull, finPrivate: finFull,
+    files: f=>{ if(f.approved===undefined) f.approved=false; if(!f.version) f.version='V1'; if(f.stageKey===undefined) f.stageKey=null; if(!f.name) f.name=f.title||'ملف'; return f; }};
+  function finFull(v){
+    const D=JSON.parse(JSON.stringify(FIN_DEFAULTS)), o=Object.assign({}, D, v), eh=o.effortHours||{};
+    ['budget','packagePrices','weeklyHours','bonusTargets'].forEach(k=>{ o[k]=Object.assign({}, D[k], o[k]||{}); });
+    o.effortHours=D.effortHours; Object.keys(eh).forEach(k=>{ o.effortHours[k]=Object.assign({}, o.effortHours[k]||{}, eh[k]||{}); });
+    if(!Array.isArray(o.offers)) o.offers=D.offers; return o;
+  }
+  const same = (c, was, now) => was===JSON.stringify(now) || !!(was && ALIKE[c] && plain(ALIKE[c](JSON.parse(was)))===plain(ALIKE[c](JSON.parse(JSON.stringify(now)))));
+  async function writeRows(c, rows, done){ /* rows: [{id,data}] ; inserts new, updates existing. done: the ids that are stored now */
     const snap = LIVE.snap[c] || (LIVE.snap[c]=new Map());
-    const changed = rows.filter(r=>snap.get(r.id)!==JSON.stringify(r.data));
+    rows = rows.map(r=>({id:r.id, data:asEdited(c, snap.get(r.id), r.data)}));
+    const changed = rows.filter(r=>!same(c, snap.get(r.id), r.data) || !done.add(r.id)), at = LIVE.heard ? LIVE.heard() : 0;
     const ins = changed.filter(r=>!snap.has(r.id)), upd = changed.filter(r=>snap.has(r.id));
     let failed=0;
     for(let i=0;i<ins.length;i+=300){
       const chunk=ins.slice(i,i+300).map(r=>({collection:c, id:r.id, data:r.data, client_id:cidOf(c,r.data), member_id:midOf(c,r.data)}));
       const {error}=await sb.from('records').insert(chunk);
       if(error){
-        if(/duplicate key/i.test(error.message)){ for(const r of ins.slice(i,i+300)){ const u=await sb.from('records').update({data:r.data, client_id:cidOf(c,r.data), member_id:midOf(c,r.data)}).eq('collection',c).eq('id',r.id); if(u.error) failed++; else snap.set(r.id, JSON.stringify(r.data)); } }
+        if(/duplicate key/i.test(error.message)){ for(const r of ins.slice(i,i+300)){ const u=await sb.from('records').update({data:r.data, client_id:cidOf(c,r.data), member_id:midOf(c,r.data)}).eq('collection',c).eq('id',r.id); if(u.error) failed++; else { snap.set(r.id, JSON.stringify(r.data)); done.add(r.id); } } }
         else { failed+=chunk.length; console.warn('insert', c, error.message); }
-      } else chunk.forEach(r=>snap.set(r.id, JSON.stringify(r.data)));
+      } else chunk.forEach(r=>{ snap.set(r.id, JSON.stringify(r.data)); done.add(r.id); });
     }
     await Promise.all(upd.map(async r=>{
       const {error, count}=await sb.from('records').update({data:r.data, client_id:cidOf(c,r.data), member_id:midOf(c,r.data)},{count:'exact'}).eq('collection',c).eq('id',r.id);
       if(error || count===0){ failed++; console.warn('update', c, r.id, error?error.message:'no permission'); }
-      else snap.set(r.id, JSON.stringify(r.data));
+      else { snap.set(r.id, JSON.stringify(r.data)); done.add(r.id); if(LIVE.wrote) LIVE.wrote(c, r.id, r.data, at); }
     }));
     return failed;
   }
-  async function deleteMissing(c, keepIds){
-    const snap = LIVE.snap[c]; if(!snap) return 0;
-    const gone=[...snap.keys()].filter(id=>!keepIds.has(id)); if(!gone.length) return 0;
+  async function deleteRows(c, ids){
+    const snap = LIVE.snap[c], gone=[...ids].filter(id=>snap && snap.has(id)); if(!gone.length) return 0;
     const {error}=await sb.from('records').delete().eq('collection',c).in('id',gone);
     if(error){ console.warn('delete', c, error.message); return gone.length; }
-    gone.forEach(id=>snap.delete(id)); return 0;
+    gone.forEach(id=>{ snap.delete(id); LIVE.waiting.forEach(p=>{ if(p.c===c) p.gone.delete(id); }); }); return 0;
   }
-  async function syncCollection(c, value){
-    const sp=SPLIT[c]; let failed=0;
-    if(SINGLE.has(c)){
-      const pub = sp? omit(value||{}, sp.keys) : (value||{});
-      failed += await writeRows(c, [{id:'__obj__', data:pub}]);
-      if(sp && sp.canWrite()) failed += await writeRows(sp.to, [{id:'__obj__', data:pick(value||{}, sp.keys)}]);
-    } else {
-      const list = withIds(c, Array.isArray(value)?value:[]);
-      failed += await writeRows(c, list.map(x=>({id:x.id, data: sp? omit(x.item, sp.keys) : x.item})));
-      failed += await deleteMissing(c, new Set(list.map(x=>x.id)));
-      if(sp && sp.canWrite()){
-        const priv=list.map(x=>({id:x.id, data:pick(x.item, sp.keys)})).filter(x=>Object.keys(x.data).length);
-        failed += await writeRows(sp.to, priv);
-      }
+  /* What a save stores is decided when he saves, not when its turn comes (GA-056). The page hands over its whole list each time. A list that waited, or that was being stored while a colleague's change arrived, was compared with what was known by then:
+     a request that came in meanwhile was not on the list and was deleted, and a colleague's change was written over with the older copy on the list. Now each save carries only what he changed since the last one, and what he took off the list himself.
+     LIVE.sent: what was handed over and is not stored yet (null = to be deleted). LIVE.waiting: the saves whose turn has not come; what could not be stored goes along with them, as before */
+  LIVE.sent = {}; LIVE.waiting = new Set(); LIVE.saves = 0;
+  function plan(c, rows, whole){
+    const snap = LIVE.snap[c] || (LIVE.snap[c]=new Map()), sent = LIVE.sent[c] || (LIVE.sent[c]=new Map()), text = new Map(rows.map(r=>[r.id, JSON.stringify(r.data)]));
+    const mine = new Set(rows.filter(r=> sent.has(r.id) ? sent.get(r.id)!==text.get(r.id) : !same(c, snap.get(r.id), asEdited(c, snap.get(r.id), r.data))).map(r=>r.id));
+    const gone = new Set(whole ? [...snap.keys(), ...[...sent.keys()].filter(id=>sent.get(id)!==null)].filter(id=>!text.has(id)) : []);
+    mine.forEach(id=>sent.set(id, text.get(id))); gone.forEach(id=>sent.set(id, null));
+    const p = {c, rows, text, mine, gone}; LIVE.waiting.add(p); return p;
+  }
+  function plansOf(c, value){
+    const sp=SPLIT[c], priv = sp && sp.canWrite();
+    if(SINGLE.has(c)) return [plan(c, [{id:'__obj__', data: sp? omit(value||{}, sp.keys) : (value||{})}])].concat(priv ? plan(sp.to, [{id:'__obj__', data:pick(value||{}, sp.keys)}]) : []);
+    const list = withIds(c, Array.isArray(value)?value:[]);
+    return [plan(c, list.map(x=>({id:x.id, data: sp? omit(x.item, sp.keys) : x.item})), true)]
+      .concat(priv ? plan(sp.to, list.map(x=>({id:x.id, data:pick(x.item, sp.keys)})).filter(x=>Object.keys(x.data).length)) : []);
+  }
+  async function store(p){
+    const sent = LIVE.sent[p.c], done = new Set(); LIVE.waiting.delete(p);
+    try{ return await writeRows(p.c, p.rows.filter(r=>p.mine.has(r.id)), done) + await deleteRows(p.c, p.gone); }
+    finally{
+      p.mine.forEach(id=>{ if(sent.get(id)===p.text.get(id)) sent.delete(id); if(!done.has(id)) LIVE.waiting.forEach(w=>{ if(w.c===p.c) w.mine.add(id); }); });
+      p.gone.forEach(id=>{ if(sent.get(id)===null) sent.delete(id); });
     }
+  }
+  async function syncCollection(c, plans){
+    let failed=0; for(const p of plans) failed += await store(p);
     if(!LIVE.meta.has(c) && !failed){ LIVE.meta.add(c); sb.from('collections_meta').insert({collection:c}).then(()=>{}); }
     return failed;
   }
@@ -137,11 +171,12 @@
     },
     set: async (key, value)=>{
       const c=coll(key); let v; try{ v=JSON.parse(value); }catch(e){ return {ok:false}; }
-      LIVE.pending++;
+      let plans; try{ plans=plansOf(c, v); }catch(e){ console.error(e); toast('⚠️ تعذّر الحفظ: '+(e.message||e), true); return {ok:false}; }
+      LIVE.pending++; LIVE.saves++;
       const prev = LIVE.queue[c] || Promise.resolve();
-      const job = prev.then(()=>syncCollection(c, v)).then(failed=>{
+      const job = prev.then(()=>syncCollection(c, plans)).then(failed=>{
         if(failed) toast('⚠️ لم يُحفظ جزء من التعديل — ليس من صلاحيتك أو انقطع الاتصال', true);
-      }).catch(e=>{ console.error(e); toast('⚠️ تعذّر الحفظ: '+(e.message||e), true); }).finally(()=>{ LIVE.pending--; });
+      }).catch(e=>{ console.error(e); toast('⚠️ تعذّر الحفظ: '+(e.message||e), true); }).finally(()=>{ plans.forEach(p=>LIVE.waiting.delete(p)); LIVE.pending--; });
       LIVE.queue[c]=job; return {ok:true};
     },
     remove: async ()=>({ok:true}),
@@ -173,7 +208,7 @@
       STATE.adminTab=myHome();
     }
     STATE.view='loading';                                  // keep the loading screen while data arrives
-    await loadAll();
+    filled=false; await loadAll(); filled=true;
     if(p.role==='client'){
       const c=STATE.clients.find(x=>x.id===p.client_id);
       if(!c){ STATE.view='login'; LIVE.authMode='pending'; LIVE.err='لم يُربط حسابك بعميل بعد — تواصل مع الوكالة.'; }
@@ -462,26 +497,79 @@
 
   /* ---------- instant updates: new leads and notifications arrive without a refresh ---------- */
   const RT_COLS = {leads:'leads', notifications:'notifications'};
+  /* An event can be late, or come after a newer one, and one that says "deleted" carries only the key. So the screen never goes back to an older row, and a deleted row does not come back by an event alone.
+     Whenever the order cannot be known, rtApply changes nothing and answers 'ask': the row is read again from the database (rtAsk). Known by `version` where the table has one, otherwise by the time the database wrote the row. */
+  let rtCount = 0, filled = true; const rtAt = new Map(), rtGone = new Set();                              // the number of the last event of a row; the rows an event said were deleted
+  const rtWhen = r=>{ const t=String((r||{}).updated_at||''), m=t.match(/\.(\d+)/); return t ? Math.floor(Date.parse(t)/1000)*1e6 + Number(((m?m[1]:'')+'000000').slice(0,6)) : 0; };
+  const rtOlder = (a, b)=> !a || !b ? false : a.version && b.version ? a.version<b.version : rtWhen(a)>0 && rtWhen(a)<rtWhen(b);
   function rtApply(ev, row, oldRow){
     const c = (row && row.collection) || (oldRow && oldRow.collection); const k = RT_COLS[c]; if(!k || !Array.isArray(STATE[k])) return false;
     const snap = LIVE.snap[c] || (LIVE.snap[c] = new Map());
     const cache = LIVE.cache[c] || (LIVE.cache[c] = []);
     if(ev==='DELETE'){
       const id = String((oldRow||{}).id||''); if(!id) return false;
+      rtAt.set(c+'|'+id, ++rtCount); rtGone.add(c+'|'+id);
       const i = STATE[k].findIndex(x=>String(x.id)===id); if(i<0) return false;
       if(snap.has(id) && snap.get(id)!==JSON.stringify(STATE[k][i])) return false;           // unsaved local edit wins
       STATE[k].splice(i,1); snap.delete(id); LIVE.cache[c] = cache.filter(r=>r.id!==id); return true;
     }
     const id = String(row.id), data = row.data; if(!data) return false;
-    const ci = cache.findIndex(r=>r.id===id); if(ci<0) cache.push(row); else cache[ci]=row;
-    const i = STATE[k].findIndex(x=>String(x.id)===id);
+    rtAt.set(c+'|'+id, ++rtCount); if(rtGone.has(c+'|'+id)) return 'ask';
+    const ci = cache.findIndex(r=>r.id===id), i = STATE[k].findIndex(x=>String(x.id)===id);
+    const mine = i>=0 && snap.has(id) && snap.get(id)!==JSON.stringify(STATE[k][i]);
+    if(ci>=0 && i>=0 && !mine && snap.get(id)!==JSON.stringify(data) && (rtOlder(row, cache[ci]) || (rtWhen(row)===rtWhen(cache[ci]) && row.version===cache[ci].version) || snap.get(id)!==JSON.stringify(cache[ci].data))) return 'ask';   // older, of the same moment, or something of his was stored since
+    if(ci<0) cache.push(row); else if(!rtOlder(row, cache[ci])) cache[ci]=row;
     if(i<0){ (c==='notifications'? STATE[k].unshift(data) : STATE[k].unshift(data)); snap.set(id, JSON.stringify(data)); return ev==='INSERT' ? 'new' : true; }
     const local = JSON.stringify(STATE[k][i]);
     if(local===JSON.stringify(data)){ snap.set(id, local); return false; }
-    if(snap.has(id) && snap.get(id)!==local) return false;                                   // unsaved local edit wins; its save follows
+    if(mine) return false;                                                                   // unsaved local edit wins; its save follows
     STATE[k][i] = data; snap.set(id, JSON.stringify(data)); return true;
   }
+  /* what the database says about one row now. row = null: it is not there, or not his to read any more. Something he has not stored yet stays as he left it */
+  function rtTruth(c, id, row){
+    const k=RT_COLS[c], snap=LIVE.snap[c]||(LIVE.snap[c]=new Map()), cache=LIVE.cache[c]||(LIVE.cache[c]=[]), i=STATE[k].findIndex(x=>String(x.id)===id), ci=cache.findIndex(r=>r.id===id), is=row?JSON.stringify(row.data):'';
+    if(i>=0 ? snap.get(id)!==JSON.stringify(STATE[k][i]) : snap.has(id)) return false;
+    if(!row){ if(ci>=0) cache.splice(ci,1); snap.delete(id); if(i<0) return false; STATE[k].splice(i,1); return true; }
+    rtGone.delete(c+'|'+id); if(ci<0) cache.push(row); else cache[ci]=row;
+    if(i>=0 && snap.get(id)===is) return false;
+    if(i<0) STATE[k].unshift(row.data); else STATE[k][i]=row.data; snap.set(id, is); return true;
+  }
+  LIVE.heard = ()=> rtCount;
+  /* an event of the same row came while his save of it was on its way: which of the two is stored is asked */
+  LIVE.wrote = (c, id, data, at)=>{ const held = RT_COLS[c] && (rtAt.get(c+'|'+id)||0)>at && (LIVE.cache[c]||[]).find(r=>r.id===id); if(held && plain(held.data)!==plain(JSON.parse(JSON.stringify(data)))) rtAsk(c, id); };
+  const rtDoubt = new Map(); let rtSoon = null, rtBad = 0;                                    // collection → the rows to read again; null = all of them, after the line was cut
+  function rtAsk(c, id){ if(id===undefined) rtDoubt.set(c, null); else if(rtDoubt.get(c)!==null) rtDoubt.set(c, (rtDoubt.get(c)||new Set()).add(id)); clearTimeout(rtSoon); rtSoon=setTimeout(rtRead, 30); }
+  async function rtRead(){
+    const work=[...rtDoubt]; rtDoubt.clear();
+    for(const [c, set] of work){
+      const ids=set && [...set], at=rtCount, snap=LIVE.snap[c]||new Map(), was=new Map(snap), got=new Map(); let changed=false;
+      try{
+        for(let from=0, n=ids?100:1000, all=1; ids ? from<ids.length : all; from+=n){
+          let q=sb.from('records').select('collection,id,data,seq,updated_at').eq('collection',c); q = ids ? q.in('id', ids.slice(from, from+n)) : q.order('seq',{ascending:true}).range(from, from+n-1);
+          const {data, error}=await q; if(error) throw error; data.forEach(r=>got.set(String(r.id), r)); all = data.length===n;
+        }
+      }catch(e){ console.warn('realtime read', e.message||e); if(rtBad++<5) (ids||[undefined]).forEach(id=>setTimeout(()=>rtAsk(c, id), 3000*rtBad)); continue; }
+      rtBad=0; if(!Array.isArray(STATE[RT_COLS[c]])) continue;
+      (ids || new Set([...was.keys(), ...got.keys()])).forEach(id=>{
+        if((rtAt.get(c+'|'+id)||0)>at || (LIVE.snap[c]||snap).get(id)!==was.get(id)) return rtAsk(c, id);    // it changed while it was being read
+        changed = rtTruth(c, id, got.get(id)||null) || changed;
+      });
+      if(changed) rtRender();
+    }
+  }
+  /* a full reading can be older than an event that came while it was on its way */
+  function rtKeep(cache, since){
+    rtAt.forEach((n, key)=>{ if(n<=since) return; const c=key.slice(0, key.indexOf('|')), id=key.slice(c.length+1), held=(LIVE.cache[c]||[]).find(r=>r.id===id), list=cache[c]||(cache[c]=[]), i=list.findIndex(r=>r.id===id);
+      if(rtGone.has(key)){ if(i>=0) list.splice(i,1); } else if(held && i<0) list.push(held); else if(held && rtOlder(list[i], held)) list[i]=held; rtAsk(c, id); });
+  }
   let rtTimer = null;
+  /* The page fills in what an older request lacks as it opens (loadAll). That is not something he wrote. Counted as unsaved, no event of that request would be taken, and his first save would write it back as it was when he opened the page, over what a colleague stored since.
+     runEscalationChecks is the first job after the filling. Where a request came without an owner, the page fills in the first seller. Nobody chose him, the database does not know of him, and the next reading takes him off again. So it stays without an owner here too, and the management gives it out. */
+  const checks = window.runEscalationChecks;
+  if(typeof checks==='function') window.runEscalationChecks = function(){
+    if(!filled){ filled=true; const s=LIVE.snap.leads, rows=new Map((LIVE.cache.leads||[]).map(r=>[r.id, r])); if(s) STATE.leads.forEach(l=>{ const id=String(l.id), r=rows.get(id); if(r && s.has(id)){ if(!('ownerId' in r.data)) l.ownerId=null; const t=JSON.stringify(l); s.set(id, t); r.data=JSON.parse(t); } }); }
+    return checks.apply(this, arguments);
+  };
   function rtRender(){
     clearTimeout(rtTimer);
     rtTimer = setTimeout(()=>{
@@ -497,8 +585,9 @@
       LIVE.rt = sb.channel('records-live')
         .on('postgres_changes', {event:'*', schema:'public', table:'records', filter:'collection=in.(leads,notifications)'}, (p)=>{
           try{
-            const r = rtApply(p.eventType, p.new && p.new.collection ? p.new : null, p.old);
-            if(!r) return;
+            const x = p.new && p.new.collection ? p.new : p.old || {}, r = rtApply(p.eventType, p.new && p.new.collection ? p.new : null, p.old);
+            if((r==='ask' || (r && p.eventType==='DELETE')) && RT_COLS[x.collection] && x.id) rtAsk(x.collection, String(x.id));
+            if(!r || r==='ask') return;
             if(r==='new' && p.new.collection==='leads'){
               const l = p.new.data || {};
               if(l.ownerId===STATE.currentMemberId || (typeof canAssignLeads==='function' && canAssignLeads()))
@@ -507,7 +596,7 @@
             rtRender();
           }catch(e){ console.warn('realtime apply', e); }
         })
-        .subscribe((st)=>{ LIVE.rtStatus = st; });
+        .subscribe((st)=>{ const cut = LIVE.rtStatus && LIVE.rtStatus!==st; LIVE.rtStatus = st; if(st==='SUBSCRIBED' && cut) Object.keys(RT_COLS).forEach(c=>rtAsk(c)); });       // what happened while the line was down was never sent
     }catch(e){ console.warn('realtime', e); }
   }
   LIVE.startRealtime = startRealtime;
@@ -703,13 +792,15 @@ function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).set
   async function refresh(){
     if(!LIVE.profile || !STATE.loaded || STATE.view==='login') return;
     if(LIVE.pending>0 || Date.now()-LIVE.lastInput<25000) return;
-    const a=document.activeElement; if(a && /INPUT|TEXTAREA|SELECT/.test(a.tagName)) return;
-    if(document.querySelector('details[open]')) return;
+    const busy = ()=>{ const a=document.activeElement; return !!((a && /INPUT|TEXTAREA|SELECT/.test(a.tagName)) || document.querySelector('details[open]')); };
+    if(busy()) return;
+    const saves=LIVE.saves, input=LIVE.lastInput;
     try{
       const {data:me}=await sb.from('profiles').select('*').eq('user_id', LIVE.user.id).maybeSingle();
       if(!me || !me.active || me.role!==LIVE.profile.role || !!me.is_admin!==!!LIVE.profile.is_admin || me.member_id!==LIVE.profile.member_id){ LIVE.profile=me; if(!me || !me.active){ STATE.view='login'; LIVE.authMode='pending'; render(); return; } location.reload(); return; }
       LIVE.profile=me; STATE.myPerms=(me.perms && typeof me.perms==='object')? me.perms : {};
       await prefetch();
+      if(LIVE.pending>0 || LIVE.saves!==saves || LIVE.lastInput!==input || busy()) return;      // he worked while it was being read: it is older than what he has. The next one comes in 90 seconds
       Object.entries(STATE_KEY).forEach(([c,k])=>{
         if(!(c in LIVE.cache) && !LIVE.meta.has(c)) return;
         setSnapFromCache(c); let v=rowsToValue(c); if(v==null) v=SINGLE.has(c)?{}:[];
