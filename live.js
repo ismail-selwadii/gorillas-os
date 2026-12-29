@@ -534,6 +534,8 @@
     if(i>=0 && snap.get(id)===is) return false;
     if(i<0) STATE[k].unshift(row.data); else STATE[k][i]=row.data; snap.set(id, is); return true;
   }
+  /* a colleague's requests under a cover (GA-036): the three functions of the database, as they answer. A database without them says so, and the page then shows nothing of it */
+  LIVE.cover = async (name, args)=>{ let r; try{ r=await sb.rpc('lead_cover'+name, args); }catch(e){ r={error:{}}; } if(!r.error) return {data:r.data}; const c=r.error.code||''; return /^(PGRST202|42883)$/.test(c) ? {error:'none'} : /^[0-9A-Z]{5}$/.test(c) ? {error:c, say:r.error.message} : {error:'offline'}; };
   LIVE.heard = ()=> rtCount;
   /* an event of the same row came while his save of it was on its way: which of the two is stored is asked */
   LIVE.wrote = (c, id, data, at)=>{ const held = RT_COLS[c] && (rtAt.get(c+'|'+id)||0)>at && (LIVE.cache[c]||[]).find(r=>r.id===id); if(held && plain(held.data)!==plain(JSON.parse(JSON.stringify(data)))) rtAsk(c, id); };
