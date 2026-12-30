@@ -20,12 +20,16 @@
   const NEWEST_FIRST = new Set(['audit','notifications','comments','campaignChanges','contentbank']);
   const SPLIT = {
     team:       {to:'salaries',   keys:['monthlySalary','settlement'], canWrite:()=>can('seeSalaries')},
-    finSettings:{to:'finPrivate', keys:['revenueTarget','cashOnHand','collectionRate','budget','varianceThreshold','marginFloor','safetyGoal','hireFund','bonusBudget','salesCommissionPct','commissionScope','accounts','incentivePct','leaderIncentivePct'], canWrite:()=>can('approveExpense')},
+    finSettings:{to:'finPrivate', keys:['revenueTarget','cashOnHand','collectionRate','budget','varianceThreshold','marginFloor','safetyGoal','hireFund','past','debts','cards','bonusBudget','salesCommissionPct','commissionScope','accounts','incentivePct','leaderIncentivePct'], canWrite:()=>can('approveExpense')},
   };
   LIVE.hidden = SPLIT.finSettings.keys;      // the page asks before it stores one of these
   const STATE_KEY = {team:'team', clients:'clients', bookings:'bookings', chats:'chats', metrics:'metrics', posts:'posts', files:'files', leads:'leads', complaints:'complaints', notifications:'notifications', comments:'comments', audit:'audit', escalations:'escalations', contentbank:'contentBank', notifprefs:'notifPrefs', compensation:'compensation', kpi:'kpiEvents', templates:'templates', invoices:'invoices', discounts:'discountRequests', campaigns:'campaignReports',
     expenses:'expenses', leaves:'leaves', checkins:'checkins', reviews:'reviews', bonusRuns:'bonusRuns', risks:'risks', accessGrants:'accessGrants', surveys:'surveys', closes:'closes', capHistory:'capHistory', finSettings:'finSettings', freelancerPaid:'freelancerPaid', jobs:'jobs', candidates:'candidates', churnLog:'churnLog', campaignChanges:'campaignChanges', extras:'extras', leadSettings:'leadSettings',
     ledger:'ledger', bankLines:'bankLines', incentiveRuns:'incentiveRuns', incentives:'incentives', deals:'deals', payrollRuns:'payrollRuns'};
+  /* which records of one kind are stored now, by name only: a file is compared with what is there and not with what this screen last heard */
+  LIVE.ids = async c => { const out=[]; for(let i=0;;i+=1000){ const {data, error}=await sb.from('records').select('id').eq('collection',c).order('id').range(i, i+999); if(error) return null; out.push(...data.map(r=>r.id)); if(data.length<1000) return out; } };
+  /* one of the records there is only one of, as it is stored at this moment: the page has it before it changes it, and reads it again afterwards */
+  LIVE.fresh = async c => { if(LIVE.pending>0) return true; const {data, error}=await sb.from('records').select('data').eq('collection',c).eq('id','__obj__').maybeSingle(); if(error) return false; if(LIVE.pending>0 || !data) return true; const text=JSON.stringify(data.data); (LIVE.snap[c]||(LIVE.snap[c]=new Map())).set('__obj__', text); if(c==='finPrivate') Object.assign(STATE.finSettings, JSON.parse(text)); else STATE[STATE_KEY[c]]=JSON.parse(text); return true; };
   LIVE.role = ()=> LIVE.profile ? LIVE.profile.role : null;
   LIVE.isAdmin = ()=> !!(LIVE.profile && LIVE.profile.is_admin && LIVE.profile.active);
   const coll = key => String(key).replace(/^agency_/,'');
