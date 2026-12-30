@@ -8,7 +8,8 @@
   const CFG = window.AGENCY_LIVE_CONFIG;
   if(!CFG || !CFG.url || /YOUR_/.test(CFG.url)){ return; }                  // not configured → local demo mode
   if(/^#sign=/.test(location.hash||'')){ return; }                           // a client signing a contract: no login, the page talks to the contract-sign function
-  if(!window.supabase){ const r=document.getElementById('root'); if(r) r.innerHTML='<div style="padding:40px;text-align:center;font-family:Tajawal,sans-serif;direction:rtl">تعذّر تحميل مكتبة الاتصال بقاعدة البيانات — تحقق من الإنترنت وحدّث الصفحة.</div>'; return; }
+  const EL=(ar, en)=>typeof window.EL==='function' ? window.EL(ar, en) : ar, ES=x=>typeof window.ES==='function' ? window.ES(x) : esc(x), EV=x=>typeof window.EV==='function' ? window.EV(x) : esc(x);
+  if(!window.supabase){ const r=document.getElementById('root'); if(r) r.innerHTML=('<div style="padding:40px;text-align:center;font-family:Tajawal,sans-serif;direction:rtl">'+EL('تعذّر تحميل مكتبة الاتصال بقاعدة البيانات — تحقق من الإنترنت. نحاول من جديد تلقائياً…','The connection to the database could not be loaded — check the internet. Trying again by itself…')+'</div>'); if(window.pageAgain) pageAgain(); return; }
   const sb = window.supabase.createClient(CFG.url, CFG.anonKey, {auth:{persistSession:true, autoRefreshToken:true, detectSessionInUrl:true}});
   const LIVE = window.AGENCY_LIVE = {sb, profile:null, profiles:[], invites:[], cache:{}, meta:new Set(), snap:{}, queue:{}, pending:0, lastInput:Date.now(), authMode:'login', needPassword:false, msg:'', err:''};
   const urlHash = location.hash || '';
@@ -19,8 +20,9 @@
   const NEWEST_FIRST = new Set(['audit','notifications','comments','campaignChanges','contentbank']);
   const SPLIT = {
     team:       {to:'salaries',   keys:['monthlySalary','settlement'], canWrite:()=>can('seeSalaries')},
-    finSettings:{to:'finPrivate', keys:['revenueTarget','cashOnHand','collectionRate','budget','varianceThreshold','marginFloor','bonusBudget','salesCommissionPct','commissionScope','accounts','incentivePct','leaderIncentivePct'], canWrite:()=>can('approveExpense')},
+    finSettings:{to:'finPrivate', keys:['revenueTarget','cashOnHand','collectionRate','budget','varianceThreshold','marginFloor','safetyGoal','hireFund','bonusBudget','salesCommissionPct','commissionScope','accounts','incentivePct','leaderIncentivePct'], canWrite:()=>can('approveExpense')},
   };
+  LIVE.hidden = SPLIT.finSettings.keys;      // the page asks before it stores one of these
   const STATE_KEY = {team:'team', clients:'clients', bookings:'bookings', chats:'chats', metrics:'metrics', posts:'posts', files:'files', leads:'leads', complaints:'complaints', notifications:'notifications', comments:'comments', audit:'audit', escalations:'escalations', contentbank:'contentBank', notifprefs:'notifPrefs', compensation:'compensation', kpi:'kpiEvents', templates:'templates', invoices:'invoices', discounts:'discountRequests', campaigns:'campaignReports',
     expenses:'expenses', leaves:'leaves', checkins:'checkins', reviews:'reviews', bonusRuns:'bonusRuns', risks:'risks', accessGrants:'accessGrants', surveys:'surveys', closes:'closes', capHistory:'capHistory', finSettings:'finSettings', freelancerPaid:'freelancerPaid', jobs:'jobs', candidates:'candidates', churnLog:'churnLog', campaignChanges:'campaignChanges', extras:'extras', leadSettings:'leadSettings',
     ledger:'ledger', bankLines:'bankLines', incentiveRuns:'incentiveRuns', incentives:'incentives', deals:'deals', payrollRuns:'payrollRuns'};
@@ -171,12 +173,12 @@
     },
     set: async (key, value)=>{
       const c=coll(key); let v; try{ v=JSON.parse(value); }catch(e){ return {ok:false}; }
-      let plans; try{ plans=plansOf(c, v); }catch(e){ console.error(e); toast('⚠️ تعذّر الحفظ: '+(e.message||e), true); return {ok:false}; }
+      let plans; try{ plans=plansOf(c, v); }catch(e){ console.error(e); toast(EL('⚠️ تعذّر الحفظ: ','⚠️ Could not save: ')+(e.message||e), true); return {ok:false}; }
       LIVE.pending++; LIVE.saves++;
       const prev = LIVE.queue[c] || Promise.resolve();
       const job = prev.then(()=>syncCollection(c, plans)).then(failed=>{
-        if(failed) toast('⚠️ لم يُحفظ جزء من التعديل — ليس من صلاحيتك أو انقطع الاتصال', true);
-      }).catch(e=>{ console.error(e); toast('⚠️ تعذّر الحفظ: '+(e.message||e), true); }).finally(()=>{ plans.forEach(p=>LIVE.waiting.delete(p)); LIVE.pending--; });
+        if(failed) toast(EL('⚠️ لم يُحفظ جزء من التعديل — ليس من صلاحيتك أو انقطع الاتصال','⚠️ A part of the change was not saved — you do not have the permission, or the connection was lost'), true);
+      }).catch(e=>{ console.error(e); toast(EL('⚠️ تعذّر الحفظ: ','⚠️ Could not save: ')+(e.message||e), true); }).finally(()=>{ plans.forEach(p=>LIVE.waiting.delete(p)); LIVE.pending--; });
       LIVE.queue[c]=job; return {ok:true};
     },
     remove: async ()=>({ok:true}),
@@ -249,7 +251,7 @@
     if(!email){ LIVE.err='اكتب بريدك أولاً.'; render(); return; }
     const {error}=await sb.auth.signInWithOtp({email, options:{shouldCreateUser:false, emailRedirectTo:location.origin+location.pathname}});   /* only existing accounts */
     LIVE.err = error? (/signups? not allowed|not found|otp_disabled/i.test(error.message)?'لا يوجد حساب بهذا البريد — الحسابات ينشئها أدمن النظام.':authErr(error.message)) : '';
-    LIVE.msg = error? '' : 'إذا كان البريد مسجّلاً أرسلنا له رابط دخول — افتحه من نفس الجهاز. ما وصلك؟ اطلب من الأدمن كلمة مرور مؤقتة جديدة.'; render();
+    LIVE.msg = error? '' : 'إذا كان البريد مسجّلاً أرسلنا له رابط دخول — افتحه من الجهاز نفسه. لم يصلك؟ اطلب من الأدمن كلمة مرور مؤقتة جديدة.'; render();
   };
   window.liveSetPassword = async function(){
     const a=(document.getElementById('lv-new1')||{}).value||'', b=(document.getElementById('lv-new2')||{}).value||'';
@@ -266,20 +268,20 @@
     const mode=LIVE.authMode, msg=LIVE.msg?`<div class="ready-box" style="margin:10px 0;">${esc(LIVE.msg)}</div>`:'', err=LIVE.err?`<div class="critical-box" style="margin:10px 0; padding:10px;">${esc(LIVE.err)}</div>`:'';
     let body='';
     const offAcc = LIVE.profile && LIVE.profile.role && !LIVE.profile.active;
-    if(mode==='pending') body=`<h2 style="margin:0 0 8px;">${offAcc?'حسابك موقوف':'حسابك بانتظار التفعيل'}</h2><p style="color:#67707f;">${offAcc?'أُوقف دخولك للنظام. إذا تعتقد أن هذا خطأ تواصل مع أدمن النظام.':'سجّلت الدخول بنجاح، لكن أدمن النظام لم يحدد صلاحيتك بعد.'}</p>${err}<button class="btn btn-ghost" onclick="liveLogout()">خروج</button>`;
-    else if(mode==='setpass') body=`<h2 style="margin:0 0 8px;">اختر كلمة مرورك</h2><p style="color:#67707f;">أول دخول — اختر كلمة مرور خاصة بك (8 أحرف على الأقل).</p>${err}
-      <div class="field"><label>كلمة المرور الجديدة</label><input id="lv-new1" type="password" autocomplete="new-password"/></div>
-      <div class="field"><label>تأكيد كلمة المرور</label><input id="lv-new2" type="password" autocomplete="new-password"/></div>
-      <button class="btn btn-primary" style="width:100%;" onclick="liveSetPassword()">حفظ والدخول</button>`;
-    else body=`<h2>تسجيل الدخول</h2><p class="lead">للفريق والعملاء — كل شخص يرى ما تسمح به صلاحيته فقط.</p>${err}${msg}
-      <div class="field"><label>البريد الإلكتروني</label><input id="lv-email" type="email" autocomplete="username" dir="ltr"/></div>
-      <div class="field"><label>كلمة المرور</label><input id="lv-pass" type="password" autocomplete="current-password" dir="ltr" onkeydown="if(event.key==='Enter') liveLogin()"/></div>
-      <button class="btn btn-primary" style="width:100%;" onclick="liveLogin()">دخول</button>
-      <button class="btn btn-ghost" style="width:100%; margin-top:8px;" onclick="liveMagic()">نسيت كلمة المرور؟</button>
-      <p class="hint" style="text-align:center;">الحسابات ينشئها أدمن النظام — أول دخول بكلمة المرور المؤقتة اللي وصلتك، وبعدها تختار كلمة مرور خاصة فيك.</p>`;
+    if(mode==='pending') body=`<h2 style="margin:0 0 8px;">${offAcc?EL('حسابك موقوف','Your account is stopped'):EL('حسابك بانتظار التفعيل','Your account is waiting to be turned on')}</h2><p style="color:#67707f;">${offAcc?EL('أُوقف دخولك للنظام. إن كنت تعتقد أن هذا خطأ فتواصل مع أدمن النظام.','Your sign-in was stopped. If you think this is a mistake, contact the system admin.'):EL('سجّلت الدخول بنجاح، لكن أدمن النظام لم يحدد صلاحيتك بعد.','You signed in, but the system admin has not set your permissions yet.')}</p>${err}<button class="btn btn-ghost" onclick="liveLogout()">${EL('خروج','Sign out')}</button>`;
+    else if(mode==='setpass') body=`<h2 style="margin:0 0 8px;">${EL('اختر كلمة مرورك','Choose your password')}</h2><p style="color:#67707f;">${EL('أول دخول — اختر كلمة مرور خاصة بك (8 أحرف على الأقل).','First sign-in — choose a password of your own (at least 8 characters).')}</p>${err}
+      <div class="field"><label>${EL('كلمة المرور الجديدة','New password')}</label><input id="lv-new1" type="password" autocomplete="new-password"/></div>
+      <div class="field"><label>${EL('تأكيد كلمة المرور','Confirm the password')}</label><input id="lv-new2" type="password" autocomplete="new-password"/></div>
+      <button class="btn btn-primary" style="width:100%;" onclick="liveSetPassword()">${EL('حفظ والدخول','Save and sign in')}</button>`;
+    else body=`<h2>${EL('تسجيل الدخول','Sign in')}</h2><p class="lead">${EL('للفريق والعملاء — كل شخص يرى ما تسمح به صلاحيته فقط.','For the team and the clients — everybody sees only what his permissions allow.')}</p>${err}${msg}
+      <div class="field"><label>${EL('البريد الإلكتروني','Email')}</label><input id="lv-email" type="email" autocomplete="username" dir="ltr"/></div>
+      <div class="field"><label>${EL('كلمة المرور','Password')}</label><input id="lv-pass" type="password" autocomplete="current-password" dir="ltr" onkeydown="if(event.key==='Enter') liveLogin()"/></div>
+      <button class="btn btn-primary" style="width:100%;" onclick="liveLogin()">${EL('دخول','Sign in')}</button>
+      <button class="btn btn-ghost" style="width:100%; margin-top:8px;" onclick="liveMagic()">${EL('نسيت كلمة المرور؟','Forgot your password?')}</button>
+      <p class="hint" style="text-align:center;">${EL('الحسابات ينشئها أدمن النظام — أول دخول بكلمة المرور المؤقتة التي وصلتك، وبعدها تختار كلمة مرور خاصة بك.','The system admin creates the accounts — sign in the first time with the temporary password you were given, then choose your own.')}</p>`;
     const mark = `<div class="brand-mark"><svg viewBox="0 0 100 100" style="width:26px; height:26px;"><circle cx="54" cy="50" r="42" fill="#0f1a2b"/><circle cx="54" cy="50" r="25" fill="none" stroke="#f4c025" stroke-width="6"/><circle cx="54" cy="50" r="9" fill="#f4c025"/><path d="M12,26 L50,50 L12,74 A45 45 0 0 1 12 26 Z" fill="#ffffff"/></svg></div>`;
-    return `<div class="login-shell"><div class="login-card single" style="direction:rtl;">
-      <div class="login-brand">${mark}<div><b>Gorillas AgencyOS</b><span>نظام تشغيل الوكالة</span></div></div>${body}</div></div>`;
+    return `<div class="login-shell">${window.feat&&feat('english')?gxLangBtn():''}<div class="login-card single" style="direction:inherit;">
+      <div class="login-brand">${mark}<div><b>Gorillas AgencyOS</b><span>${EL('نظام تشغيل الوكالة','Agency operating system')}</span></div></div>${body}</div></div>`;
   };
 
   /* ---------- users & permissions (admin only — lives in Settings) ----------
@@ -313,64 +315,64 @@
   }
   function newDraft(){ return {name:'', email:'', role:'account_manager', member:'__new__', client:'', pass:genTempPass(), perms:{}}; }
   window.renderUsersAdmin = function(){
-    if(!LIVE.isAdmin()) return `<div class="empty"><div class="big">🔒</div>المستخدمون والصلاحيات لأدمن النظام فقط.</div>`;
-    if(!LIVE.usersLoaded){ loadUsers(); return `<div class="empty">...جارِ تحميل المستخدمين</div>`; }
+    if(!LIVE.isAdmin()) return `<div class="empty"><div class="big">🔒</div>${EL('المستخدمون والصلاحيات لأدمن النظام فقط.','Only the system admin can see users and permissions.')}</div>`;
+    if(!LIVE.usersLoaded){ loadUsers(); return `<div class="empty">${EL('...جارِ تحميل المستخدمين','...Loading the users')}</div>`; }
     const d = LIVE.draft = LIVE.draft || newDraft(), me = LIVE.user.id;
     const list = LIVE.profiles.slice().sort((a,b)=>(a.user_id===me?-1:(b.user_id===me?1:0)) || ((a.active?0:1)-(b.active?0:1)) || String(a.display_name||a.email||'').localeCompare(String(b.display_name||b.email||''),'ar'));
     const accepted = new Set(list.map(p=>(p.email||'').toLowerCase()));
     const waiting = LIVE.invites.filter(i=>!accepted.has((i.email||'').toLowerCase()));
-    const staffOpts = sel => `<option value="__new__" ${sel==='__new__'?'selected':''}>➕ ملف موظف جديد باسمه</option>${STATE.team.filter(m=>m.active!==false).map(m=>`<option value="${esc(m.id)}" ${sel===m.id?'selected':''}>${esc(m.name)} — ${esc(deptLabel(m.role))}</option>`).join('')}`;
-    const clientOpts = sel => `<option value="">— اختر العميل —</option>${STATE.clients.map(c=>`<option value="${esc(c.id)}" ${sel===c.id?'selected':''}>${esc(c.company)}</option>`).join('')}`;
+    const staffOpts = sel => `<option value="__new__" ${sel==='__new__'?'selected':''}>${EL('➕ ملف موظف جديد باسمه','➕ A new employee file under this name')}</option>${STATE.team.filter(m=>m.active!==false).map(m=>`<option value="${esc(m.id)}" ${sel===m.id?'selected':''}>${esc(m.name)} — ${esc(deptLabel(m.role))}</option>`).join('')}`;
+    const clientOpts = sel => `<option value="">${EL('— اختر العميل —','— Choose the client —')}</option>${STATE.clients.map(c=>`<option value="${esc(c.id)}" ${sel===c.id?'selected':''}>${esc(c.company)}</option>`).join('')}`;
     const roleOpts = sel => jobOpts().concat([['client','عميل (بوابة العميل)']]).map(([k,v])=>`<option value="${k}" ${sel===k?'selected':''}>${esc(v)}</option>`).join('');
     const active = list.filter(p=>p.active && p.role).length;
     return `${LIVE.cred?credBoxHTML(LIVE.cred, 'liveHideCred()'):''}
     ${adminOnlyCardHTML()}
-    <div class="card"><h3>➕ إنشاء مستخدم</h3>
+    <div class="card"><h3>${EL('➕ إنشاء مستخدم','➕ Create a user')}</h3>
       <div class="form-grid">
-        <div class="field"><label>الاسم</label><input id="lu-name" value="${esc(d.name)}" oninput="AGENCY_LIVE.draft.name=this.value"/></div>
-        <div class="field"><label>البريد الإلكتروني</label><input id="lu-email" type="email" dir="ltr" autocomplete="off" value="${esc(d.email)}" oninput="AGENCY_LIVE.draft.email=this.value" onchange="liveDraftEmail(this.value)"/></div>
-        <div class="field"><label>الوظيفة</label><select id="lu-role" onchange="liveDraftRole(this.value)">${roleOpts(d.role)}</select></div>
+        <div class="field"><label>${EL('الاسم','Name')}</label><input id="lu-name" value="${esc(d.name)}" oninput="AGENCY_LIVE.draft.name=this.value"/></div>
+        <div class="field"><label>${EL('البريد الإلكتروني','Email')}</label><input id="lu-email" type="email" dir="ltr" autocomplete="off" value="${esc(d.email)}" oninput="AGENCY_LIVE.draft.email=this.value" onchange="liveDraftEmail(this.value)"/></div>
+        <div class="field"><label>${EL('الوظيفة','Job')}</label><select id="lu-role" onchange="liveDraftRole(this.value)">${roleOpts(d.role)}</select></div>
         ${d.role==='client'
-          ? `<div class="field"><label>العميل</label><select id="lu-client" onchange="AGENCY_LIVE.draft.client=this.value">${clientOpts(d.client)}</select></div>`
-          : `<div class="field"><label>ملف الموظف</label><select id="lu-member" onchange="AGENCY_LIVE.draft.member=this.value">${staffOpts(d.member)}</select></div>`}
-        <div class="field"><label>كلمة المرور المؤقتة</label><div class="nc-inline"><input id="lu-pass" dir="ltr" autocomplete="off" value="${esc(d.pass)}" oninput="AGENCY_LIVE.draft.pass=this.value" style="flex:1; min-width:0;"/><button class="btn btn-sm btn-ghost" type="button" onclick="liveNewPass()" title="توليد كلمة مرور جديدة">🎲</button></div></div>
+          ? `<div class="field"><label>${EL('العميل','Client')}</label><select id="lu-client" onchange="AGENCY_LIVE.draft.client=this.value">${clientOpts(d.client)}</select></div>`
+          : `<div class="field"><label>${EL('ملف الموظف','Employee file')}</label><select id="lu-member" onchange="AGENCY_LIVE.draft.member=this.value">${staffOpts(d.member)}</select></div>`}
+        <div class="field"><label>${EL('كلمة المرور المؤقتة','Temporary password')}</label><div class="nc-inline"><input id="lu-pass" dir="ltr" autocomplete="off" value="${esc(d.pass)}" oninput="AGENCY_LIVE.draft.pass=this.value" style="flex:1; min-width:0;"/><button class="btn btn-sm btn-ghost" type="button" onclick="liveNewPass()" title="${EL('توليد كلمة مرور جديدة','Make a new password')}">🎲</button></div></div>
       </div>
-      ${d.role==='client'?'':`<div class="nc-group" style="margin-top:4px;">صلاحياته — جاهزة حسب الوظيفة، شغّل أو أطفِ اللي تبيه</div>${permEditorHTML(d.role, d.perms, k=>`liveDraftPerm('${k}', this.checked)`)}`}
-      <button class="btn" style="margin-top:14px;" ${LIVE.busy?'disabled':''} onclick="liveCreateUser()">${LIVE.busy?'...جارِ الإنشاء':'إنشاء الحساب'}</button>
-      <p class="hint">يدخل الشخص بالبريد وكلمة المرور المؤقتة، والنظام يجبره يختار كلمة مرور خاصة فيه أول مرة. ما يحتاج أي بريد يوصله.</p></div>
-    <div class="section-title">الحسابات <span class="count">${active} نشط من ${list.length}</span></div>
+      ${d.role==='client'?'':`<div class="nc-group" style="margin-top:4px;">${EL('صلاحياته — جاهزة حسب الوظيفة، فعّل أو أوقف ما تريد','Permissions — ready by job, turn on or off what you want')}</div>${permEditorHTML(d.role, d.perms, k=>`liveDraftPerm('${k}', this.checked)`)}`}
+      <button class="btn" style="margin-top:14px;" ${LIVE.busy?'disabled':''} onclick="liveCreateUser()">${LIVE.busy?EL('...جارِ الإنشاء','...Creating'):EL('إنشاء الحساب','Create the account')}</button>
+      <p class="hint">${EL('يدخل الشخص بالبريد وكلمة المرور المؤقتة، والنظام يطلب منه اختيار كلمة مرور خاصة به أول مرة. لا يحتاج إلى أي رسالة بريد.','The person signs in with the email and the temporary password, and the system asks for a new password the first time. No email has to be sent.')}</p></div>
+    <div class="section-title">${EL('الحسابات ','Accounts ')}<span class="count">${active}${EL(' نشط من ',' active of ')}${list.length}</span></div>
     ${list.map(p=>acctCard(p)).join('')}
-    ${waiting.length?`<div class="card"><h3>⏳ دعوات قديمة بالبريد لم تُقبل (${waiting.length})</h3><p class="hint" style="margin-top:0;">الطريقة الجديدة أسهل: أنشئ الحساب من فوق بكلمة مرور مؤقتة، والدعوة القديمة تنحذف تلقائياً.</p>
-      ${waiting.map(i=>`<div class="acct-actions" style="margin-top:6px;"><b>${esc(i.display_name||'—')}</b><span class="acct-sub" dir="ltr" style="margin:0;">${esc(i.email)}</span><span class="badge internal">${esc(roleLabel(i.role))}</span><button class="btn btn-sm btn-danger-ghost" onclick="liveCancelInvite('${esc(i.email)}')">إلغاء</button></div>`).join('')}</div>`:''}
-    <div class="card"><h3>💾 نسخة احتياطية</h3><p class="hint" style="margin-top:0;">قاعدة البيانات تُنسخ تلقائياً لدى Supabase. يمكنك أيضاً تنزيل نسخة كاملة بصيغة JSON في أي وقت.</p><button class="btn btn-sm btn-ghost" onclick="liveExport()">⬇️ تنزيل نسخة كاملة</button></div>`;
+    ${waiting.length?`<div class="card"><h3>${EL('⏳ دعوات قديمة بالبريد لم تُقبل (','⏳ Old email invitations that were not accepted (')}${waiting.length})</h3><p class="hint" style="margin-top:0;">${EL('الطريقة الجديدة أسهل: أنشئ الحساب من فوق بكلمة مرور مؤقتة، والدعوة القديمة تُحذف تلقائياً.','The new way is easier: create the account above with a temporary password, and the old invitation is deleted automatically.')}</p>
+      ${waiting.map(i=>`<div class="acct-actions" style="margin-top:6px;"><b>${esc(i.display_name||'—')}</b><span class="acct-sub" dir="ltr" style="margin:0;">${esc(i.email)}</span><span class="badge internal">${esc(roleLabel(i.role))}</span><button class="btn btn-sm btn-danger-ghost" onclick="liveCancelInvite('${esc(i.email)}')">${EL('إلغاء','Cancel')}</button></div>`).join('')}</div>`:''}
+    <div class="card"><h3>${EL('💾 نسخة احتياطية','💾 Backup copy')}</h3><p class="hint" style="margin-top:0;">${EL('قاعدة البيانات تُنسخ تلقائياً لدى Supabase. يمكنك أيضاً تنزيل نسخة كاملة بصيغة JSON في أي وقت.','Supabase copies the database automatically. You can also download a full copy as JSON at any time.')}</p><button class="btn btn-sm btn-ghost" onclick="liveExport()">${EL('⬇️ تنزيل نسخة كاملة','⬇️ Download a full copy')}</button></div>`;
   };
   function acctCard(p){
     const me = p.user_id===LIVE.user.id, role=p.role, off=!p.active;
     const name = esc(p.display_name || (p.email||'').split('@')[0] || '—');
     if(me || p.is_admin){
-      const ownJob = `<select onchange="liveSetRole('${p.user_id}', this.value)" aria-label="مسماك الوظيفي">${jobOpts().map(([k,v])=>`<option value="${k}" ${role===k?'selected':''}>${esc(v)}</option>`).join('')}</select>`;
-      const ownLink = `<select onchange="liveSetLink('${p.user_id}','member_id', this.value)" aria-label="ملفك في الفريق"><option value="">${p.member_id?'— بدون ملف موظف —':'⚠️ اربط حسابك بملفك في الفريق'}</option>${STATE.team.filter(m=>m.active!==false).map(m=>`<option value="${esc(m.id)}" ${p.member_id===m.id?'selected':''}>${esc(m.name)} — ${esc(deptLabel(m.role))}</option>`).join('')}</select>`;
-      return `<div class="acct-card me"><div class="acct-head"><div><div class="acct-name">${name} <span class="badge client-visible">🛡️ أدمن النظام${me?' (أنت)':''}</span> ${role?`<span class="badge internal">${esc(roleLabel(role))}</span>`:''}</div>
-        <div class="acct-sub"><span dir="ltr">${esc(p.email||'')}</span>${p.member_id?' · مرتبط بـ: '+esc(memberName(p.member_id)):''}</div></div></div>
-        <p class="hint" style="margin-bottom:0;">كل الصلاحيات مفتوحة لك مهما كان مسماك الوظيفي. صفة «أدمن النظام» لا تنتقل لحساب ثاني، ولا يمكن إيقاف حسابك.</p>
-        ${me?`<div class="acct-actions"><span class="hint" style="margin:0;">مسماك الوظيفي:</span>${ownJob}<span class="hint" style="margin:0;">ملفك في الفريق:</span>${ownLink}</div>`:''}</div>`;
+      const ownJob = `<select onchange="liveSetRole('${p.user_id}', this.value)" aria-label="${EL('مسماك الوظيفي','Your job title')}">${jobOpts().map(([k,v])=>`<option value="${k}" ${role===k?'selected':''}>${esc(v)}</option>`).join('')}</select>`;
+      const ownLink = `<select onchange="liveSetLink('${p.user_id}','member_id', this.value)" aria-label="${EL('ملفك في الفريق','Your file in the team')}"><option value="">${p.member_id?EL('— بدون ملف موظف —','— No employee file —'):EL('⚠️ اربط حسابك بملفك في الفريق','⚠️ Link your account to your file in the team')}</option>${STATE.team.filter(m=>m.active!==false).map(m=>`<option value="${esc(m.id)}" ${p.member_id===m.id?'selected':''}>${esc(m.name)} — ${esc(deptLabel(m.role))}</option>`).join('')}</select>`;
+      return `<div class="acct-card me"><div class="acct-head"><div><div class="acct-name">${name} <span class="badge client-visible">${EL('🛡️ أدمن النظام','🛡️ System admin')}${me?EL(' (أنت)',' (You)'):''}</span> ${role?`<span class="badge internal">${esc(roleLabel(role))}</span>`:''}</div>
+        <div class="acct-sub"><span dir="ltr">${esc(p.email||'')}</span>${p.member_id?EL(' · مرتبط بـ: ',' · Linked to: ')+esc(memberName(p.member_id)):''}</div></div></div>
+        <p class="hint" style="margin-bottom:0;">${EL('كل الصلاحيات مفتوحة لك مهما كان مسماك الوظيفي. صفة «أدمن النظام» لا تنتقل إلى حساب آخر، ولا يمكن إيقاف حسابك.','You have every permission whatever your job title is. “System admin” does not move to another account, and your account cannot be stopped.')}</p>
+        ${me?`<div class="acct-actions"><span class="hint" style="margin:0;">${EL('مسماك الوظيفي:','Your job title:')}</span>${ownJob}<span class="hint" style="margin:0;">${EL('ملفك في الفريق:','Your file in the team:')}</span>${ownLink}</div>`:''}</div>`;
     }
     const ov = p.perms||{}, n = role && role!=='client' ? permChangedCount(role, ov) : 0;
     const linked = role==='client' ? ((STATE.clients.find(c=>c.id===p.client_id)||{}).company || '') : (p.member_id ? memberName(p.member_id) : '');
-    const status = !role ? '<span class="badge internal">بلا صلاحية</span>' : (off ? '<span class="badge risk">موقوف</span>' : (p.password_set ? '<span class="badge client-visible">نشط</span>' : '<span class="badge internal">بانتظار أول دخول</span>'));
-    const roleSel = `<select onchange="liveSetRole('${p.user_id}', this.value)" aria-label="الوظيفة">${!role?'<option value="" selected>— بلا صلاحية —</option>':''}${jobOpts().concat([['client','عميل (بوابة العميل)']]).map(([k,v])=>`<option value="${k}" ${role===k?'selected':''}>${esc(v)}</option>`).join('')}</select>`;
+    const status = !role ? ('<span class="badge internal">'+EL('بلا صلاحية','No permission')+'</span>') : (off ? ('<span class="badge risk">'+EL('موقوف','Stopped')+'</span>') : (p.password_set ? ('<span class="badge client-visible">'+EL('نشط','Active')+'</span>') : ('<span class="badge internal">'+EL('بانتظار أول دخول','Waiting for the first sign-in')+'</span>')));
+    const roleSel = `<select onchange="liveSetRole('${p.user_id}', this.value)" aria-label="${EL('الوظيفة','Job')}">${!role?('<option value="" selected>'+EL('— بلا صلاحية —','— No permission —')+'</option>'):''}${jobOpts().concat([['client',EL('عميل (بوابة العميل)','Client (client portal)')]]).map(([k,v])=>`<option value="${k}" ${role===k?'selected':''}>${esc(v)}</option>`).join('')}</select>`;
     const linkSel = role==='client'
-      ? `<select onchange="liveSetLink('${p.user_id}','client_id', this.value)" aria-label="العميل"><option value="">${linked?'':'⚠️ '}اختر العميل</option>${STATE.clients.map(c=>`<option value="${esc(c.id)}" ${p.client_id===c.id?'selected':''}>${esc(c.company)}</option>`).join('')}</select>`
-      : (role && !p.member_id ? `<select onchange="liveSetLink('${p.user_id}','member_id', this.value)" aria-label="ملف الموظف"><option value="">⚠️ اربطه بملف موظف</option>${STATE.team.filter(m=>m.active!==false).map(m=>`<option value="${esc(m.id)}">${esc(m.name)} — ${esc(deptLabel(m.role))}</option>`).join('')}</select>` : '');
-    const reset = LIVE.resetFor===p.user_id ? `<div class="gate-box" style="margin-top:10px;"><p class="hint" style="margin:0 0 6px; font-weight:700;">كلمة مرور مؤقتة جديدة — يغيّرها أول ما يدخل</p>
-      <div class="nc-inline"><input id="lu-rp-${p.user_id}" dir="ltr" value="${esc(LIVE.resetPass||'')}" style="flex:1; min-width:0;"/><button class="btn btn-sm" ${LIVE.busy?'disabled':''} onclick="liveConfirmReset('${p.user_id}')">حفظ</button><button class="btn btn-sm btn-ghost" onclick="liveCancelReset()">إلغاء</button></div></div>` : '';
+      ? `<select onchange="liveSetLink('${p.user_id}','client_id', this.value)" aria-label="${EL('العميل','Client')}"><option value="">${linked?'':'⚠️ '}${EL('اختر العميل','Choose the client')}</option>${STATE.clients.map(c=>`<option value="${esc(c.id)}" ${p.client_id===c.id?'selected':''}>${esc(c.company)}</option>`).join('')}</select>`
+      : (role && !p.member_id ? `<select onchange="liveSetLink('${p.user_id}','member_id', this.value)" aria-label="${EL('ملف الموظف','Employee file')}"><option value="">${EL('⚠️ اربطه بملف موظف','⚠️ Link to an employee file')}</option>${STATE.team.filter(m=>m.active!==false).map(m=>`<option value="${esc(m.id)}">${esc(m.name)} — ${esc(deptLabel(m.role))}</option>`).join('')}</select>` : '');
+    const reset = LIVE.resetFor===p.user_id ? `<div class="gate-box" style="margin-top:10px;"><p class="hint" style="margin:0 0 6px; font-weight:700;">${EL('كلمة مرور مؤقتة جديدة — يغيّرها عند أول دخول','New temporary password — changed at the first sign-in')}</p>
+      <div class="nc-inline"><input id="lu-rp-${p.user_id}" dir="ltr" value="${esc(LIVE.resetPass||'')}" style="flex:1; min-width:0;"/><button class="btn btn-sm" ${LIVE.busy?'disabled':''} onclick="liveConfirmReset('${p.user_id}')">${EL('حفظ','Save')}</button><button class="btn btn-sm btn-ghost" onclick="liveCancelReset()">${EL('إلغاء','Cancel')}</button></div></div>` : '';
     return `<div class="acct-card ${off||!role?'off':''}"><div class="acct-head"><div>
-        <div class="acct-name">${name} ${role?`<span class="badge internal">${esc(roleLabel(role))}</span>`:''} ${status} ${n?`<span class="badge internal">${n} صلاحية معدّلة</span>`:''}</div>
-        <div class="acct-sub"><span dir="ltr">${esc(p.email||'')}</span>${linked?' · مرتبط بـ: '+esc(linked):''}</div></div></div>
-      ${role && role!=='client' ? fold('lu-perm-'+p.user_id, '🔑 الصلاحيات'+(n?` — ${n} معدّلة`:''), permEditorHTML(role, ov, k=>`liveSetPerm('${p.user_id}','${k}', this.checked)`) + (n?`<button class="btn btn-sm btn-ghost" style="margin-top:10px;" onclick="liveResetPerms('${p.user_id}')">↺ رجوع لصلاحيات الوظيفة</button>`:'')) : ''}
+        <div class="acct-name">${name} ${role?`<span class="badge internal">${esc(roleLabel(role))}</span>`:''} ${status} ${n?`<span class="badge internal">${n}${EL(' صلاحية معدّلة',' permission changed')}</span>`:''}</div>
+        <div class="acct-sub"><span dir="ltr">${esc(p.email||'')}</span>${linked?EL(' · مرتبط بـ: ',' · Linked to: ')+esc(linked):''}</div></div></div>
+      ${role && role!=='client' ? fold('lu-perm-'+p.user_id, EL('🔑 الصلاحيات','🔑 Permissions')+(n?` — ${n}${EL(' معدّلة',' changed')}`:''), permEditorHTML(role, ov, k=>`liveSetPerm('${p.user_id}','${k}', this.checked)`) + (n?`<button class="btn btn-sm btn-ghost" style="margin-top:10px;" onclick="liveResetPerms('${p.user_id}')">${EL('↺ رجوع لصلاحيات الوظيفة','↺ Back to the job\'s permissions')}</button>`:'')) : ''}
       <div class="acct-actions">${roleSel}${linkSel}
-        ${role?`<button class="btn btn-sm btn-ghost" onclick="liveStartReset('${p.user_id}')">🔑 كلمة مرور مؤقتة جديدة</button>`:''}
-        <button class="btn btn-sm ${off?'':'btn-danger-ghost'}" ${LIVE.busy?'disabled':''} onclick="liveToggleActive('${p.user_id}', ${off})">${off?'إعادة التفعيل':'إيقاف الدخول'}</button></div>
+        ${role?`<button class="btn btn-sm btn-ghost" onclick="liveStartReset('${p.user_id}')">${EL('🔑 كلمة مرور مؤقتة جديدة','🔑 New temporary password')}</button>`:''}
+        <button class="btn btn-sm ${off?'':'btn-danger-ghost'}" ${LIVE.busy?'disabled':''} onclick="liveToggleActive('${p.user_id}', ${off})">${off?EL('إعادة التفعيل','Turn on again'):EL('إيقاف الدخول','Stop sign-in')}</button></div>
       ${reset}</div>`;
   }
   async function updateProfile(uidv, patch){
@@ -394,14 +396,14 @@
     const d=LIVE.draft||newDraft(), g=id=>((document.getElementById(id)||{}).value||'');
     d.name=g('lu-name')||d.name; d.email=g('lu-email')||d.email; d.pass=g('lu-pass')||d.pass;
     const name=(d.name||'').trim(), email=(d.email||'').trim().toLowerCase(), pass=(d.pass||'').trim();
-    if(!name){ alert('اكتب الاسم.'); return; }
-    if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)){ alert('اكتب بريداً صحيحاً.'); return; }
-    if(pass.length<8){ alert('كلمة المرور المؤقتة 8 أحرف على الأقل.'); return; }
+    if(!name){ alert(EL('اكتب الاسم.','Write the name.')); return; }
+    if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)){ alert(EL('اكتب بريداً صحيحاً.','Write a correct email.')); return; }
+    if(pass.length<8){ alert(EL('كلمة المرور المؤقتة 8 أحرف على الأقل.','The temporary password has at least 8 characters.')); return; }
     const old=LIVE.profiles.find(p=>(p.email||'').toLowerCase()===email);
-    if(old && old.is_admin){ alert('هذا بريد أدمن النظام.'); return; }
-    if(old && !confirm('هذا البريد له حساب مسبقاً.\nتحديث وظيفته وصلاحياته وإعطاؤه كلمة المرور المؤقتة الجديدة؟')) return;
+    if(old && old.is_admin){ alert(EL('هذا بريد أدمن النظام.','This is the system admin\'s email.')); return; }
+    if(old && !confirm(EL('هذا البريد له حساب مسبقاً.\nتحديث وظيفته وصلاحياته وإعطاؤه كلمة المرور المؤقتة الجديدة؟','This email already has an account. Update its job and permissions and give it the new temporary password?'))) return;
     let member_id=null, client_id=null, newMember=null;
-    if(d.role==='client'){ client_id=d.client||g('lu-client'); if(!client_id){ alert('اختر العميل — أضفه أولاً من «العملاء».'); return; } }
+    if(d.role==='client'){ client_id=d.client||g('lu-client'); if(!client_id){ alert(EL('اختر العميل — أضفه أولاً من «العملاء».','Choose the client — add him first in “Clients”.')); return; } }
     else {
       member_id = d.member || g('lu-member') || '__new__';
       if(member_id==='__new__'){
@@ -415,7 +417,7 @@
     LIVE.busy=false;
     if(!r.ok){
       if(newMember){ STATE.team=STATE.team.filter(m=>m.id!==newMember.id); saveTeam(); }
-      alert('⚠️ لم يُنشأ الحساب: '+fnErr(r)); render(); return;
+      alert(EL('⚠️ لم يُنشأ الحساب: ','⚠️ The account was not created: ')+fnErr(r)); render(); return;
     }
     logAudit(null, r.existed?'تحديث حساب مستخدم':'إنشاء مستخدم', `${name} — ${roleLabel(d.role)}`);
     const mem=newMember||STATE.team.find(m=>m.id===member_id)||{};
@@ -425,26 +427,26 @@
   window.liveSetPerm = async function(uidv, k, val){
     const p=LIVE.profiles.find(x=>x.user_id===uidv); if(!p) return;
     const perms=nextPerms(p.role, p.perms||{}, k, val), err=await updateProfile(uidv, {perms});
-    if(err) toast('تعذّر الحفظ: '+err, true);
-    else { logAudit(null,'تعديل صلاحية مستخدم', `${p.display_name||p.email}: ${PERM_LABEL(k)} ${val?'✔ تشغيل':'✖ إيقاف'}`); toast('✅ حُفظت — تُطبَّق عنده خلال دقيقة'); }
+    if(err) toast(EL('تعذّر الحفظ: ','Could not save: ')+err, true);
+    else { logAudit(null,'تعديل صلاحية مستخدم', `${p.display_name||p.email}: ${PERM_LABEL(k)} ${val?'✔ تشغيل':'✖ إيقاف'}`); toast(EL('✅ حُفظت — تُطبَّق عنده خلال دقيقة','✅ Saved — it works on his side within a minute')); }
     render();
   };
   window.liveResetPerms = async function(uidv){
     const p=LIVE.profiles.find(x=>x.user_id===uidv); if(!p) return;
     const err=await updateProfile(uidv, {perms:{}});
-    if(err) toast('تعذّر الحفظ: '+err, true); else { logAudit(null,'رجوع لصلاحيات الوظيفة', p.display_name||p.email); toast('✅ رجعت صلاحياته لصلاحيات وظيفته'); }
+    if(err) toast(EL('تعذّر الحفظ: ','Could not save: ')+err, true); else { logAudit(null,'رجوع لصلاحيات الوظيفة', p.display_name||p.email); toast(EL('✅ رجعت صلاحياته لصلاحيات وظيفته','✅ The permissions are back to those of the job')); }
     render();
   };
   window.liveSetRole = async function(uidv, role){
     const p=LIVE.profiles.find(x=>x.user_id===uidv); if(!p || !role){ render(); return; }
     const self = uidv===LIVE.user.id;
     if(self && role==='client'){ render(); return; }
-    if(!confirm(self?`تغيير مسماك الوظيفي إلى «${roleLabel(role)}»؟\nتبقى أدمن النظام بكل الصلاحيات.`:`تغيير وظيفة ${p.display_name||p.email} إلى «${roleLabel(role)}»؟\nصلاحياته ترجع لصلاحيات الوظيفة الجديدة.`)){ render(); return; }
+    if(!confirm(self?`${EL('تغيير مسماك الوظيفي إلى «','Change your job title to “')}${roleLabel(role)}${EL('»؟','”?')}\n${EL('تبقى أدمن النظام بكل الصلاحيات.','You stay the system admin with every permission.')}`:`${EL('تغيير وظيفة ','Change the job of ')}${p.display_name||p.email}${EL(' إلى «',' to “')}${roleLabel(role)}${EL('»؟','”?')}\n${EL('صلاحياته ترجع لصلاحيات الوظيفة الجديدة.','The permissions go back to those of the new job.')}`)){ render(); return; }
     const patch=self? {role} : {role, perms:{}};
     if(role==='client') patch.member_id=null;
     else { patch.client_id=null; if(!p.member_id){ const m=STATE.team.find(x=>(x.email||'').toLowerCase()===(p.email||'').toLowerCase()); if(m) patch.member_id=m.id; } }
     const err=await updateProfile(uidv, patch);
-    if(err){ alert('تعذّر التغيير: '+err); render(); return; }
+    if(err){ alert(EL('تعذّر التغيير: ','Could not change it: ')+err); render(); return; }
     logAudit(null,'تغيير وظيفة مستخدم', `${p.display_name||p.email}: ${roleLabel(role)}`);
     if(self){ location.reload(); return; }
     render();
@@ -452,7 +454,7 @@
   window.liveSetLink = async function(uidv, field, val){
     const p=LIVE.profiles.find(x=>x.user_id===uidv); if(!p || !['member_id','client_id'].includes(field)) return;
     const err=await updateProfile(uidv, {[field]: val||null});
-    if(err){ alert('تعذّر الربط: '+err); render(); return; }
+    if(err){ alert(EL('تعذّر الربط: ','Could not link it: ')+err); render(); return; }
     logAudit(null,'ربط حساب مستخدم', `${p.display_name||p.email}`);
     if(uidv===LIVE.user.id){ location.reload(); return; }
     render();
@@ -462,11 +464,11 @@
   window.liveConfirmReset = async function(uidv){
     const p=LIVE.profiles.find(x=>x.user_id===uidv); if(!p || LIVE.busy) return;
     const pass=((document.getElementById('lu-rp-'+uidv)||{}).value||'').trim();
-    if(pass.length<8){ alert('كلمة المرور المؤقتة 8 أحرف على الأقل.'); return; }
+    if(pass.length<8){ alert(EL('كلمة المرور المؤقتة 8 أحرف على الأقل.','The temporary password has at least 8 characters.')); return; }
     LIVE.busy=true; render();
     const r=await callAdmin('resetPassword', {user_id:uidv, password:pass});
     LIVE.busy=false;
-    if(!r.ok){ alert('⚠️ لم تتغير كلمة المرور: '+fnErr(r)); render(); return; }
+    if(!r.ok){ alert(EL('⚠️ لم تتغير كلمة المرور: ','⚠️ The password did not change: ')+fnErr(r)); render(); return; }
     p.password_set=false; LIVE.resetFor=null; LIVE.resetPass='';
     logAudit(null,'كلمة مرور مؤقتة جديدة', p.display_name||p.email);
     const mem=STATE.team.find(m=>m.id===p.member_id)||{};
@@ -475,19 +477,19 @@
   };
   window.liveToggleActive = async function(uidv, val){
     const p=LIVE.profiles.find(x=>x.user_id===uidv); if(!p || LIVE.busy) return;
-    if(!confirm(val?`إعادة تفعيل دخول ${p.display_name||p.email}؟`:`إيقاف دخول ${p.display_name||p.email}؟\nيتوقف وصوله لأي بيانات فوراً، ويبقى سجله وتاريخه محفوظ. تقدر تعيد تفعيله بضغطة.`)) return;
+    if(!confirm(val?`${EL('إعادة تفعيل دخول ','Turn on the sign-in of ')}${p.display_name||p.email}${EL('؟','?')}`:`${EL('إيقاف دخول ','Stop the sign-in of ')}${p.display_name||p.email}${EL('؟','?')}\n${EL('يتوقف وصوله لأي بيانات فوراً، ويبقى سجله وتاريخه محفوظين. يمكنك إعادة تفعيله بضغطة.','All access to data stops at once, and the history is kept. You can turn it on again with one press.')}`)) return;
     LIVE.busy=true; render();
     const r=await callAdmin('setActive', {user_id:uidv, active:!!val});
     LIVE.busy=false;
     if(!r.ok){
       const err=await updateProfile(uidv, {active:!!val});      /* the database still blocks all data access without the service */
-      if(err){ alert('تعذّر التنفيذ: '+fnErr(r)); render(); return; }
-      toast((val?'✅ أُعيد التفعيل':'⛔ أُوقف وصوله للبيانات')+' — '+fnErr(r), true);
-    } else toast(val?'✅ أُعيد تفعيل الدخول':'⛔ أُوقف الدخول — سجله محفوظ');
+      if(err){ alert(EL('تعذّر التنفيذ: ','Could not do it: ')+fnErr(r)); render(); return; }
+      toast((val?EL('✅ أُعيد التفعيل','✅ Turned on again'):EL('⛔ أُوقف وصوله للبيانات','⛔ Access to data was stopped'))+' — '+fnErr(r), true);
+    } else toast(val?EL('✅ أُعيد تفعيل الدخول','✅ Sign-in is on again'):EL('⛔ أُوقف الدخول — سجله محفوظ','⛔ Sign-in is stopped — the history is kept'));
     p.active=!!val; logAudit(null, val?'إعادة تفعيل مستخدم':'إيقاف دخول مستخدم', p.display_name||p.email);
     render();
   };
-  window.liveCancelInvite = async function(email){ if(!confirm('إلغاء دعوة '+email+'؟')) return; await sb.from('invites').delete().eq('email',email); await loadUsers(); };
+  window.liveCancelInvite = async function(email){ if(!confirm(EL('إلغاء دعوة ','Cancel the invitation of ')+email+EL('؟','?'))) return; await sb.from('invites').delete().eq('email',email); await loadUsers(); };
   window.liveExport = function(){
     const out={exportedAt:new Date().toISOString(), by:LIVE.user&&LIVE.user.email, data:{}};
     Object.entries(STATE_KEY).forEach(([c,k])=>{ out.data[c]=STATE[k]; });
@@ -593,7 +595,7 @@
             if(r==='new' && p.new.collection==='leads'){
               const l = p.new.data || {};
               if(l.ownerId===STATE.currentMemberId || (typeof canAssignLeads==='function' && canAssignLeads()))
-                toast('📥 عميل محتمل جديد: '+(l.name||'')+(l.company?' — '+l.company:'')+(l.ownerId===STATE.currentMemberId?' — لك، تواصل الحين':''));
+                toast(EL('📥 عميل محتمل جديد: ','📥 New lead: ')+(l.name||'')+(l.company?' — '+l.company:'')+(l.ownerId===STATE.currentMemberId?EL(' — لك، تواصل الآن',' — for you, make contact now'):''));
             }
             rtRender();
           }catch(e){ console.warn('realtime apply', e); }
@@ -616,7 +618,7 @@
   }
   async function setSecret(k, v){ const {error} = await sb.rpc('admin_set_secret', {k, v}); if(error) throw error; }
   const esc2 = (t)=> (typeof esc==='function'? esc(t) : String(t));
-  const fmtAt = (iso)=>{ try{ return new Date(iso).toLocaleString('ar-KW-u-nu-latn',{dateStyle:'medium', timeStyle:'short', timeZone:'Asia/Kuwait'}); }catch(e){ return iso; } };
+  const fmtAt = (iso)=>{ try{ return new Date(iso).toLocaleString(EL('ar-KW-u-nu-latn','en-GB'),{dateStyle:'medium', timeStyle:'short', timeZone:'Asia/Kuwait'}); }catch(e){ return iso; } };
   function sheetScript(token){
     /* lines 1–2 stay the same in every version, so the code can be updated without retyping the secret on line 2 */
     return `/* Gorillas AgencyOS → Google Sheet (Leads). Paste into Extensions → Apps Script, then Deploy → New deployment → Web app. */
@@ -698,57 +700,57 @@ function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).set
     if(!isAdmin()) return '';
     if(LI.status===null && !LI.loading) setTimeout(loadIntStatus, 0);
     const st = LI.status||{}, has = k=>!!st[k];
-    const row = (ok, t)=>`<div style="display:flex;gap:8px;align-items:center;padding:4px 0;"><span class="badge ${ok?'client-visible':'risk'}">${ok?'✔ جاهز':'✖ ناقص'}</span><span>${t}</span></div>`;
-    const copyBtn = (id)=>`<button class="btn btn-sm btn-ghost" onclick="liveCopy('${id}')">📋 نسخ</button>`;
-    return `<div class="card"><h3>🔌 الربط: إعلانات ميتا ← النظام ← Google Sheets</h3>
+    const row = (ok, t)=>`<div style="display:flex;gap:8px;align-items:center;padding:4px 0;"><span class="badge ${ok?'client-visible':'risk'}">${ok?EL('✔ جاهز','✔ Ready'):EL('✖ ناقص','✖ missing')}</span><span>${t}</span></div>`;
+    const copyBtn = (id)=>`<button class="btn btn-sm btn-ghost" onclick="liveCopy('${id}')">${EL('📋 نسخ','📋 Copy')}</button>`;
+    return `<div class="card"><h3>${EL('🔌 الربط: إعلانات ميتا ← النظام ← Google Sheets','🔌 Connection: Meta ads → the system → Google Sheets')}</h3>
       ${LI.err?`<div class="critical-box"><div class="critical-head">⚠️ ${esc2(LI.err)}</div></div>`:''}
-      ${LI.loading&&!LI.status?'<p class="hint">جاري التحقق…</p>':`
+      ${LI.loading&&!LI.status?('<p class="hint">'+EL('جاري التحقق…','Checking…')+'</p>'):`
       ${row(has('lead_intake_key_hash'), 'مفتاح Make'+(has('lead_intake_key_hash')?' — آخر إنشاء '+fmtAt(st.lead_intake_key_hash.at):''))}
       ${row(has('sheet_token') && has('sheet_webhook_url'), 'Google Sheet'+(has('sheet_webhook_url')?' — '+esc2(st.sheet_webhook_url.hint||'')+' · '+fmtAt(st.sheet_webhook_url.at):''))}`}
-      <p class="hint">كل عميل محتمل يعبّي فورم الإعلان يوصل هنا خلال ثواني، ينعطى لموظف المبيعات الأعلى KPI، وينحفظ صف له بالشيت ويتحدث كل ما تغيّرت حالته.</p></div>
+      <p class="hint">${EL('كل عميل محتمل يملأ نموذج الإعلان يصل هنا خلال ثوانٍ، ويُسند إلى موظف المبيعات الأعلى KPI، ويُحفظ له صف في الشيت يتحدث كلما تغيّرت حالته.','Every lead who fills in the ad form arrives here within seconds, is assigned to the salesperson with the highest KPI, and gets a row in the sheet that updates whenever his status changes.')}</p></div>
 
-    <div class="card"><h3>1️⃣ Make — من فورم ميتا للنظام</h3>
+    <div class="card"><h3>${EL('1️⃣ Make — من فورم ميتا للنظام','1️⃣ Make — from the Meta form to the system')}</h3>
       <ol class="hint" style="margin:0 0 10px; padding-inline-start:18px;">
-        <li>في Make: سيناريو جديد ← <b>Facebook Lead Ads ← Watch Leads</b> ← اختر صفحة Gorillas والفورم.</li>
-        <li>أضف بعده <b>HTTP ← Make a request</b>: الطريقة <b>POST</b>، والرابط:</li></ol>
+        <li>${EL('في Make: سيناريو جديد ← ','In Make: a new scenario → ')}<b>Facebook Lead Ads ${EL('←','→')} Watch Leads</b>${EL(' ← اختر صفحة Gorillas والفورم.',' → Choose the Gorillas page and the form.')}</li>
+        <li>${EL('أضف بعده ','After it add ')}<b>HTTP ${EL('←','→')} Make a request</b>${EL(': الطريقة ',': How ')}<b>POST</b>${EL('، والرابط:',', with the link:')}</li></ol>
       <div class="lead-copy"><code id="li-url">${esc2(FN_URL)}</code>${copyBtn('li-url')}</div>
       <ol class="hint" start="3" style="margin:10px 0; padding-inline-start:18px;">
-        <li>Headers: أضف <b>x-intake-key</b> وقيمته المفتاح اللي تنشئه تحت (تلصقه أنت بـ Make).</li>
-        <li>Body type: <b>Application/x-www-form-urlencoded</b> ← أضف هالحقول (Key بالضبط كما هو، والقيمة اخترها من مخرجات Watch Leads):</li></ol>
-      ${bizTable(['Key','القيمة من Watch Leads'], MAKE_FIELDS.map(([k,v])=>`<tr><td dir="ltr" style="font-family:ui-monospace,monospace;"><b>${k}</b></td><td>${v}</td></tr>`))}
-      <p class="hint">أي سؤال إضافي بالفورم: أضفه بأي اسم — يظهر ببطاقة العميل المحتمل تحت «تفاصيل الفورم». نفس الـ Lead لو انرسل مرتين ما يتكرر.</p>
-      ${LI.key?`<div class="gate-box"><b>🔑 مفتاحك الجديد — يظهر مرة وحدة فقط:</b><div class="lead-copy" style="margin-top:6px;"><code id="li-key">${esc2(LI.key)}</code>${copyBtn('li-key')}</div><p class="hint" style="margin:6px 0 0;">انسخه الحين والصقه بـ Make. النظام يحفظ بصمته فقط، فما نقدر نعرضه مرة ثانية. <button class="btn btn-sm btn-ghost" onclick="liveHideKey()">أخفيه</button></p></div>`
-        :`<button class="btn btn-sm" ${LI.busy?'disabled':''} onclick="liveNewIntakeKey()">🔑 ${has('lead_intake_key_hash')?'إنشاء مفتاح جديد (يوقف القديم)':'إنشاء مفتاح Make'}</button>`}
-      <p class="hint">5. شغّل السيناريو (ON) وجرّبه بـ «Run once» مع Lead تجريبي من <b>Meta Lead Ads Testing Tool</b>. بالخطة المجانية، Make يفحص الفورم كل 15 دقيقة كحد أدنى إذا ما كان التريقر فوري.</p></div>
+        <li>${EL('Headers: أضف ','Headers: add ')}<b>x-intake-key</b>${EL(' وقيمته المفتاح الذي تنشئه في الأسفل (تلصقه أنت في Make).',' and its value is the key you create below (you paste it in Make yourself).')}</li>
+        <li>Body type: <b>Application/x-www-form-urlencoded</b>${EL(' ← أضف هذه الحقول (Key كما هو بالضبط، والقيمة اخترها من مخرجات Watch Leads):',' → Add these fields (the key exactly as it is, and take the value from the output of Watch Leads):')}</li></ol>
+      ${bizTable(['Key',EL('القيمة من Watch Leads','Value from Watch Leads')], MAKE_FIELDS.map(([k,v])=>`<tr><td dir="ltr" style="font-family:ui-monospace,monospace;"><b>${k}</b></td><td>${v}</td></tr>`))}
+      <p class="hint">${EL('أي سؤال إضافي في النموذج: أضفه بأي اسم، ويظهر في بطاقة العميل المحتمل تحت «تفاصيل الفورم». الـ Lead نفسه لا يتكرر وإن أُرسل مرتين.','Any other question in the form: add it under any name, and it shows on the lead\'s card under “Form details”. The same lead is not repeated even if it is sent twice.')}</p>
+      ${LI.key?`<div class="gate-box"><b>${EL('🔑 مفتاحك الجديد — يظهر مرة واحدة فقط:','🔑 Your new key — shown only once:')}</b><div class="lead-copy" style="margin-top:6px;"><code id="li-key">${esc2(LI.key)}</code>${copyBtn('li-key')}</div><p class="hint" style="margin:6px 0 0;">${EL('انسخه الآن والصقه في Make. النظام يحفظ بصمته فقط، فلا يمكن عرضه مرة أخرى. ','Copy it now and paste it in Make. The system keeps only its fingerprint, so it cannot be shown again. ')}<button class="btn btn-sm btn-ghost" onclick="liveHideKey()">${EL('إخفاء','Hide')}</button></p></div>`
+        :`<button class="btn btn-sm" ${LI.busy?'disabled':''} onclick="liveNewIntakeKey()">🔑 ${has('lead_intake_key_hash')?EL('إنشاء مفتاح جديد (يوقف القديم)','Create a new key (stops the old one)'):EL('إنشاء مفتاح Make','Create a Make key')}</button>`}
+      <p class="hint">${EL('5. شغّل السيناريو (ON) وجرّبه بـ «Run once» مع Lead تجريبي من ','5. Turn the scenario ON and test it with “Run once” and a test lead from ')}<b>Meta Lead Ads Testing Tool</b>${EL('. في الخطة المجانية يفحص Make النموذج كل 15 دقيقة على الأقل إن لم يكن الـ Trigger فورياً.','. On the free plan Make checks the form every 15 minutes at least, unless the trigger is instant.')}</p></div>
 
-    <div class="card"><h3>2️⃣ Google Sheets — مرجع دائم وحالة محدّثة</h3>
-      <p class="hint">الشيت سجل دائم: كل عميل محتمل له صف بحالته (من الـ9 حالات المعتمدة) ويتحدث تلقائياً. <b>ما ينحذف أي صف أبداً</b> — العميل اللي ينأرشف أو ينحذف من النظام يبقى صفه وينكتب تاريخه بعمود «مؤرشف / محذوف من النظام». الأعمدة اللي تضيفها بنفسك بالشيت ما يلمسها النظام، بس تعديل أعمدة النظام يدوياً ينكتب فوقه مع أول تحديث.</p>
+    <div class="card"><h3>${EL('2️⃣ Google Sheets — مرجع دائم وحالة محدّثة','2️⃣ Google Sheets — a permanent record with the latest status')}</h3>
+      <p class="hint">${EL('الشيت سجل دائم: كل عميل محتمل له صف بحالته (من الـ9 حالات المعتمدة) ويتحدث تلقائياً. ','The sheet is a permanent record: every lead has a row with its status (one of the 9 approved ones), updated automatically. ')}<b>${EL('لا يُحذف أي صف أبداً','No row is ever deleted')}</b>${EL(' — العميل الذي يُؤرشف أو يُحذف من النظام يبقى صفه ويُكتب تاريخه في عمود «مؤرشف / محذوف من النظام». الأعمدة التي تضيفها بنفسك في الشيت لا يلمسها النظام، لكن أي تعديل يدوي على أعمدة النظام يُكتب فوقه مع أول تحديث.',' — A lead who is archived or deleted in the system keeps his row, and the date is written in the column for archived or deleted leads. The system does not touch columns you add yourself, but anything typed in the system\'s columns is written over at the next update.')}</p>
       <ol class="hint" style="margin:0 0 10px; padding-inline-start:18px;">
-        <li>افتح شيت جديد ← <b>Extensions ← Apps Script</b> ← امسح الموجود والصق الكود تحت.</li>
-        <li>شغّل الدالة <b>setup</b> مرة (يطلب صلاحية الشيت — وافق).</li>
-        <li><b>Deploy ← New deployment ← Web app</b>: Execute as <b>Me</b> · Who has access <b>Anyone</b> ← Deploy ← انسخ رابط <b>Web app URL</b> (ينتهي بـ /exec).</li>
-        <li>الصق الرابط تحت واحفظ.</li></ol>
-      ${LI.token?`<div class="gate-box" style="margin-bottom:10px;"><b>📄 كود الشيت — فيه رمز سري يظهر مرة وحدة:</b><div class="lead-copy" style="align-items:flex-start; margin-top:6px;"><pre class="lead-code" id="li-code" style="flex:1;">${esc2(sheetScript(LI.token))}</pre>${copyBtn('li-code')}</div></div>`
-        :`<button class="btn btn-sm" ${LI.busy?'disabled':''} onclick="liveNewSheetToken()">📄 ${has('sheet_token')?'إنشاء كود جديد (يوقف القديم)':'إنشاء كود الشيت'}</button>`}
-      <div class="form-grid" style="margin-top:10px;"><div class="field" style="grid-column:1/-1;"><label>رابط Web app</label><input id="li-sheet" dir="ltr" placeholder="https://script.google.com/macros/s/…/exec" value="${esc2(LI.sheetUrl)}" oninput="AGENCY_LIVE.leadInt.sheetUrl=this.value"/></div></div>
-      <div class="acct-actions"><button class="btn btn-sm" ${LI.busy?'disabled':''} onclick="liveSaveSheetUrl()">💾 حفظ الرابط</button>${has('sheet_webhook_url')?`<button class="btn btn-sm btn-danger-ghost" onclick="liveStopSheet()">إيقاف المزامنة</button>`:''}</div>
-      <p class="hint">الشيت يتحدث تلقائياً كل ما تغيّرت مرحلة العميل المحتمل أو مسؤوله أو موعد متابعته أو ملاحظاته. التعديل يكون من النظام، والشيت للأرشيف والمشاركة.</p></div>
+        <li>${EL('افتح شيت جديد ← ','Open a new sheet → ')}<b>Extensions ${EL('←','→')} Apps Script</b>${EL(' ← امسح الموجود والصق الكود تحت.',' → Clear what is there and paste the code below.')}</li>
+        <li>${EL('شغّل الدالة ','Run the function ')}<b>setup</b>${EL(' مرة (يطلب صلاحية الشيت — وافق).',' once (it asks for access to the sheet — agree).')}</li>
+        <li><b>Deploy ${EL('←','→')} New deployment ${EL('←','→')} Web app</b>: Execute as <b>Me</b> · Who has access <b>Anyone</b>${EL(' ← Deploy ← انسخ رابط ',' → Deploy → copy the link ')}<b>Web app URL</b>${EL(' (ينتهي بـ /exec).',' (ends with /exec).')}</li>
+        <li>${EL('الصق الرابط تحت واحفظ.','Paste the link below and save.')}</li></ol>
+      ${LI.token?`<div class="gate-box" style="margin-bottom:10px;"><b>${EL('📄 كود الشيت — فيه رمز سري يظهر مرة واحدة:','📄 The sheet code — it has a secret that is shown only once:')}</b><div class="lead-copy" style="align-items:flex-start; margin-top:6px;"><pre class="lead-code" id="li-code" style="flex:1;">${esc2(sheetScript(LI.token))}</pre>${copyBtn('li-code')}</div></div>`
+        :`<button class="btn btn-sm" ${LI.busy?'disabled':''} onclick="liveNewSheetToken()">📄 ${has('sheet_token')?EL('إنشاء كود جديد (يوقف القديم)','Create a new code (stops the old one)'):EL('إنشاء كود الشيت','Create the sheet code')}</button>`}
+      <div class="form-grid" style="margin-top:10px;"><div class="field" style="grid-column:1/-1;"><label>${EL('رابط Web app','Web app link')}</label><input id="li-sheet" dir="ltr" placeholder="https://script.google.com/macros/s/…/exec" value="${esc2(LI.sheetUrl)}" oninput="AGENCY_LIVE.leadInt.sheetUrl=this.value"/></div></div>
+      <div class="acct-actions"><button class="btn btn-sm" ${LI.busy?'disabled':''} onclick="liveSaveSheetUrl()">${EL('💾 حفظ الرابط','💾 Save the link')}</button>${has('sheet_webhook_url')?`<button class="btn btn-sm btn-danger-ghost" onclick="liveStopSheet()">${EL('إيقاف المزامنة','Stop the sync')}</button>`:''}</div>
+      <p class="hint">${EL('الشيت يتحدث تلقائياً كلما تغيّرت مرحلة العميل المحتمل أو مسؤوله أو موعد متابعته أو ملاحظاته. التعديل يكون من النظام، والشيت للأرشيف والمشاركة.','The sheet updates automatically whenever a lead\'s stage, person in charge, follow-up date or notes change. Changes are made in the system, and the sheet is for the archive and for sharing.')}</p></div>
 
-    <div class="card"><h3>3️⃣ تجربة الربط</h3>
-      <p class="hint" style="margin-top:0;">يرسل عميل محتمل تجريبي عبر نفس الطريق اللي يمشي فيه عميل ميتا الحقيقي (التوزيع، وقت الرد، الإشعار، والشيت).</p>
-      <button class="btn btn-sm" ${LI.busy?'disabled':''} onclick="liveTestLead()">📤 إرسال عميل محتمل تجريبي</button>
-      ${LI.test?`<div class="${LI.test.ok?'gate-box':'critical-box'}" style="margin-top:10px;">${LI.test.ok?`✅ وصل — المسؤول: <b>${esc2(LI.test.owner||'بدون (توزيع يدوي)')}</b> · الأولوية ${esc2(LI.test.priority||'')}${LI.test.respond_before_iso?' · لازم يتواصل قبل '+esc2(kwClock(LI.test.respond_before_iso))+' '+esc2(kwDay(LI.test.respond_before_iso)):''}${LI.test.duplicate_of?' · ⚠️ موجود مسبقاً: '+esc2(LI.test.duplicate_of):''}`:'⚠️ '+esc2(LI.test.error||'فشل')}</div>`:''}
+    <div class="card"><h3>${EL('3️⃣ تجربة الربط','3️⃣ Test the connection')}</h3>
+      <p class="hint" style="margin-top:0;">${EL('يرسل عميلاً محتملاً تجريبياً عبر الطريق نفسه الذي يمر به عميل ميتا الحقيقي (التوزيع، وقت الرد، الإشعار، والشيت).','Sends a test lead along the same path as a real Meta lead (distribution, reply time, notification and the sheet).')}</p>
+      <button class="btn btn-sm" ${LI.busy?'disabled':''} onclick="liveTestLead()">${EL('📤 إرسال عميل محتمل تجريبي','📤 Send a test lead')}</button>
+      ${LI.test?`<div class="${LI.test.ok?'gate-box':'critical-box'}" style="margin-top:10px;">${LI.test.ok?`${EL('✅ وصل — المسؤول: ','✅ Arrived — in charge: ')}<b>${esc2(LI.test.owner||'بدون (توزيع يدوي)')}</b>${EL(' · الأولوية ',' · Priority ')}${esc2(LI.test.priority||'')}${LI.test.respond_before_iso?EL(' · يجب أن يتواصل قبل ',' · contact is due before ')+esc2(kwClock(LI.test.respond_before_iso))+' '+esc2(kwDay(LI.test.respond_before_iso)):''}${LI.test.duplicate_of?EL(' · ⚠️ موجود مسبقاً: ',' · ⚠️ already there: ')+esc2(LI.test.duplicate_of):''}`:'⚠️ '+esc2(LI.test.error||'فشل')}</div>`:''}
     </div>`;
   };
   window.liveCopy = async function(id){
     const el=document.getElementById(id); if(!el) return; const t=el.innerText;
-    try{ await navigator.clipboard.writeText(t); toast('📋 تم النسخ'); }
-    catch(e){ const r=document.createRange(); r.selectNodeContents(el); const s=getSelection(); s.removeAllRanges(); s.addRange(r); toast('حدّدنا النص — انسخه (Ctrl/⌘+C)'); }
+    try{ await navigator.clipboard.writeText(t); toast(EL('📋 تم النسخ','📋 Copied')); }
+    catch(e){ const r=document.createRange(); r.selectNodeContents(el); const s=getSelection(); s.removeAllRanges(); s.addRange(r); toast(EL('حدّدنا النص — انسخه (Ctrl/⌘+C)','The text is selected — copy it (Ctrl/⌘+C)')); }
   };
   window.liveHideKey = function(){ LI.key=''; render(); };
   window.liveNewIntakeKey = async function(){
     if(!isAdmin()) return;
-    if(LI.status && LI.status.lead_intake_key_hash && !confirm('إنشاء مفتاح جديد يوقف المفتاح الحالي — لازم تحدّثه بـ Make. نكمل؟')) return;
+    if(LI.status && LI.status.lead_intake_key_hash && !confirm(EL('إنشاء مفتاح جديد يوقف المفتاح الحالي — يجب أن تحدّثه في Make. هل نكمل؟','A new key stops the present one — you have to update it in Make. Go on?'))) return;
     LI.busy=true; render();
     try{ const key='gk_'+rand(30); await setSecret('lead_intake_key_hash', await sha256hex(key)); LI.key=key; logAudit(null,'ربط العملاء المحتملين','إنشاء مفتاح Make جديد'); await loadIntStatus(); }
     catch(e){ toast('⚠️ '+(e.message||e), true); }
@@ -756,7 +758,7 @@ function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).set
   };
   window.liveNewSheetToken = async function(){
     if(!isAdmin()) return;
-    if(LI.status && LI.status.sheet_token && !confirm('كود جديد يوقف الشيت الحالي لين تلصق الكود الجديد بـ Apps Script وتنشره. نكمل؟')) return;
+    if(LI.status && LI.status.sheet_token && !confirm(EL('كود جديد يوقف الشيت الحالي حتى تلصق الكود الجديد في Apps Script وتنشره. هل نكمل؟','A new code stops the present sheet until you paste the new code in Apps Script and publish it. Go on?'))) return;
     LI.busy=true; render();
     try{ const t=rand(30); await setSecret('sheet_token', t); LI.token=t; logAudit(null,'ربط العملاء المحتملين','إنشاء كود Google Sheet'); await loadIntStatus(); }
     catch(e){ toast('⚠️ '+(e.message||e), true); }
@@ -765,14 +767,14 @@ function out_(o) { return ContentService.createTextOutput(JSON.stringify(o)).set
   window.liveSaveSheetUrl = async function(){
     if(!isAdmin()) return;
     const u=String((document.getElementById('li-sheet')||{}).value||LI.sheetUrl||'').trim();
-    if(!/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(u)){ toast('الرابط لازم يكون رابط Web app من Apps Script وينتهي بـ /exec', true); return; }
+    if(!/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(u)){ toast(EL('يجب أن يكون الرابط رابط Web app من Apps Script وأن ينتهي بـ /exec','The link must be a Web app link from Apps Script that ends with /exec'), true); return; }
     LI.busy=true; render();
-    try{ await setSecret('sheet_webhook_url', u); LI.sheetUrl=''; logAudit(null,'ربط العملاء المحتملين','حفظ رابط Google Sheet'); toast('✅ انحفظ — أي تغيير على العملاء المحتملين يوصل للشيت'); await loadIntStatus(); }
+    try{ await setSecret('sheet_webhook_url', u); LI.sheetUrl=''; logAudit(null,'ربط العملاء المحتملين','حفظ رابط Google Sheet'); toast(EL('✅ حُفظ — أي تغيير على العملاء المحتملين يصل إلى الشيت','✅ Saved — every change on the leads reaches the sheet')); await loadIntStatus(); }
     catch(e){ toast('⚠️ '+(e.message||e), true); }
     LI.busy=false; render();
   };
   window.liveStopSheet = async function(){
-    if(!isAdmin() || !confirm('إيقاف مزامنة الشيت؟ (الشيت نفسه يبقى كما هو)')) return;
+    if(!isAdmin() || !confirm(EL('إيقاف مزامنة الشيت؟ (الشيت نفسه يبقى كما هو)','Stop the sync of the sheet? (the sheet itself stays as it is)'))) return;
     try{ await setSecret('sheet_webhook_url', ''); logAudit(null,'ربط العملاء المحتملين','إيقاف مزامنة Google Sheet'); await loadIntStatus(); }catch(e){ toast('⚠️ '+(e.message||e), true); }
   };
   window.liveTestLead = async function(){
